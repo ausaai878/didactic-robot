@@ -1,0 +1,40 @@
+=== COMPLETE REBUILD PLAN ===
+
+PROBLEMS IDENTIFIED:
+1. Recording stuck in "file missing" - root cause: FFmpeg never starts or fails silently
+2. Screen audio not working - root cause: restrictOwnAudio defaults to TRUE in Chrome
+3. Recording service too complex - waiting for producers that never match criteria
+
+FIXES TO APPLY:
+
+## FIX 1: Screen Audio (DONE)
+- Added restrict OwnAudio: false to getDisplayMedia audio constraints  
+- Added systemAudio: 'include' hint
+- Better logging to show audio capture status
+
+## FIX 2: Simplified Recording Logic (TO DO)
+Current problem: Recording waits for producers with specific criteria that don't match
+
+New approach:
+- Record ALL video producers (don't filter by source/role)
+- Record ALL audio producers (mic + screen audio)
+- Start FFmpeg immediately even with just audio
+- Add producers dynamically as they appear (restart FFmpeg when needed)
+
+## FIX 3: Better Error Handling
+- If FFmpeg fails, mark recording as 'failed' immediately
+- Log FFmpeg stderr to console
+- Auto-retry once if FFmpeg crashes
+- Timeout recordings that sit in 'recording' state for >10 minutes
+
+## FIX 4: Proper Cleanup
+- Always stop recording when class ends (DONE - added to closeRoom)
+- Clean up zombie SDP files
+- Delete failed recording files
+
+DEPLOYMENT STEPS:
+1. Fix screen audio (useMeeting.js) ✓
+2. Simplify recording service (recordingService.js)
+3. Test with simple case: 1 teacher, camera ON, mic ON
+4. Test with screen share + audio
+5. Verify recording appears after class ends

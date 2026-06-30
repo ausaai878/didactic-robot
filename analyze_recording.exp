@@ -1,0 +1,33 @@
+#!/usr/bin/expect -f
+set timeout 30
+set password "/WnV+be@qyL2cH5U"
+set host "31.97.60.80"
+
+spawn ssh -o StrictHostKeyChecking=no root@$host
+expect "password:"
+send "$password\r"
+
+expect "# "
+send "cd /root/lms-app\r"
+
+expect "# "
+send "echo '=== Latest Recording ==='\r"
+
+expect "# "
+send "docker exec lms-backend ls -lh /app/class-recordings/*.mp4 | tail -1\r"
+
+expect "# "
+send "echo '\n=== FFmpeg Process Logs ==='\r"
+
+expect "# "
+send "docker-compose logs backend 2>&1 | grep -E 'RECORDING|FFmpeg|class-13' | tail -80\r"
+
+expect "# "
+send "echo '\n=== Check Video Info ==='\r"
+
+expect "# "
+send "docker exec lms-backend ffprobe -v error -show_entries format=duration:stream=codec_name,codec_type /app/class-recordings/class13_final.mp4 2>/dev/null | head -20\r"
+
+expect "# "
+send "exit\r"
+expect eof

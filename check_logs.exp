@@ -1,0 +1,33 @@
+#!/usr/bin/expect -f
+set timeout 30
+set password "/WnV+be@qyL2cH5U"
+set host "31.97.60.80"
+
+spawn ssh -o StrictHostKeyChecking=no root@$host
+expect "password:"
+send "$password\r"
+
+expect "# "
+send "cd /root/lms-app\r"
+
+expect "# "
+send "echo '=== Latest Recording Attempts ==='\r"
+
+expect "# "
+send "docker-compose logs backend 2>&1 | grep -i 'RECORDING\\|ffmpeg' | tail -50\r"
+
+expect "# "
+send "echo '\n=== Database Status ==='\r"
+
+expect "# "
+send "docker exec lms-postgres psql -U lmsuser -d language_lms -c \"SELECT id, class_id, status, file_name, started_at FROM class_recordings ORDER BY id DESC LIMIT 5;\"\r"
+
+expect "# "
+send "echo '\n=== Files on Disk ==='\r"
+
+expect "# "
+send "docker exec lms-backend ls -lh /app/class-recordings/*.mp4 2>/dev/null | tail -10 || echo 'No MP4 files'\r"
+
+expect "# "
+send "exit\r"
+expect eof

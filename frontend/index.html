@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/png" href="/logo_square.png" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>EduSuite OS - Advanced Language Learning Platform</title>
+    <!-- Preconnect to Google Fonts CDN — establishes TCP+TLS early so font CSS
+         and font files download faster. Eliminates ~200ms of connection overhead. -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <style>
+      * { box-sizing: border-box; }
+      html, body, #root { 
+        overflow-x: hidden; 
+        width: 100%; 
+        max-width: 100vw;
+        margin: 0;
+        padding: 0;
+      }
+      /* Prevent layout shift while fonts load */
+      body { font-family: 'Plus Jakarta Sans', system-ui, sans-serif; }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>

@@ -1,0 +1,181 @@
+services:
+  # ─────────────────────────────────────────────
+  # PostgreSQL Database
+  # ─────────────────────────────────────────────
+  postgres:
+    image: postgres:15-alpine
+    container_name: lms-postgres
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 1500M        # Was 512M — enough for shared_buffers + query caching
+        reservations:
+          memory: 512M         # Guarantee minimum even under pressure
+    environment:
+      POSTGRES_DB: language_lms
+      POSTGRES_USER: lmsuser
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-LmsDB2024SecurePass}
+      # ── PostgreSQL performance tuning ─────────────────────────────────────
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8"
+    command: >
+      postgres
+        -c shared_buffers=384MB
+        -c effective_cache_size=1GB
+        -c work_mem=16MB
+        -c maintenance_work_mem=128MB
+        -c max_connections=200
+        -c wal_buffers=16MB
+        -c checkpoint_completion_target=0.9
+        -c random_page_cost=1.1
+        -c effective_io_concurrency=200
+        -c max_worker_processes=2
+        -c max_parallel_workers_per_gather=1
+        -c max_parallel_workers=2
+        -c log_min_duration_statement=1000
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./backend/src/migrations/000_complete_schema.sql:/docker-entrypoint-initdb.d/01-master-schema.sql
+    networks:
+      - lms-network
+    ports:
+      - "5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lmsuser -d language_lms"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─────────────────────────────────────────────
+  # Backend API (Node 22 + mediasoup)
+  # ─────────────────────────────────────────────
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: lms-backend
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 4096M        # 4GB: Node + mediasoup workers + FFmpeg for 10 concurrent recordings
+        reservations:
+          memory: 1024M        # Guarantee 1GB baseline
+    # Use host networking for Mediasoup to avoid Docker port mapping overhead
+    network_mode: host
+    env_file:
+      - ./backend/.env
+    environment:
+      NODE_ENV: production
+      PORT: 5001
+      DB_HOST: 127.0.0.1
+      DB_PORT: 5433
+      DEBUG: "mediasoup*"
+      # ── mediasoup (REQUIRED for video conferencing) ───────────────────────
+      MEDIASOUP_ANNOUNCED_IP: ${VPS_PUBLIC_IP:-31.97.60.80}
+      MEDIASOUP_LISTEN_IP: 0.0.0.0
+      MEDIASOUP_MIN_PORT: 40000
+      MEDIASOUP_MAX_PORT: 49999          # 10,000 ports — enough for 10 concurrent meetings × 30 peers
+      MEDIASOUP_WORKERS: 2              # Explicit: 2 workers for 2-core VPS (don't let auto-detect guess)
+      MEDIASOUP_MAX_INCOMING_BITRATE: 1500000
+      RECORDER_BACKEND: ffmpeg
+      RECORDING_OUTPUT_DIR: /app/class-recordings
+      RECORDINGS_TMP_DIR: /app/class-recordings-tmp  # tmpfs RAM disk — zero SSD I/O during live recording
+      # ── TURN server credentials ────────────────────────────────────────────
+      TURN_URL: ${TURN_URL:-turn:31.97.60.80:3478}
+      TURN_USERNAME: ${TURN_USERNAME:-lmsuser}
+      TURN_CREDENTIAL: ${TURN_CREDENTIAL:-lmspass123}
+      TURN_ENABLED: "true"
+      # ── Node.js UV threadpool for heavy async I/O (DB, file ops) ──────────
+      UV_THREADPOOL_SIZE: 16
+
+    volumes:
+      - ./backend/uploads:/app/uploads
+      - recordings_data:/app/class-recordings         # SSD: final MP4 output + parts archive
+      - recordings_tmp:/app/class-recordings-tmp      # RAM disk: live .ts chunks (tmpfs)
+      - ./backend/.env:/app/.env:ro
+      - ./backend/src:/app/src:ro
+    # ports: are ignored in network_mode: host
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+
+
+  # ─────────────────────────────────────────────
+  # coturn — STUN/TURN server for NAT traversal
+  # ─────────────────────────────────────────────
+  coturn:
+    image: coturn/coturn:latest
+    container_name: lms-coturn
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 256M         # Was 128M — handles more concurrent TURN relay sessions
+        reservations:
+          memory: 64M
+    # host networking is simplest for coturn relay; avoids NAT hairpin issues
+    network_mode: host
+    volumes:
+      - ./coturn/turnserver.conf:/etc/coturn/turnserver.conf:ro
+    command: ["-c", "/etc/coturn/turnserver.conf"]
+
+  # ─────────────────────────────────────────────
+  # Frontend (React + Nginx)
+  # ─────────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_URL: ${VITE_API_URL:-https://queenaxe.com/api}
+        VITE_RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID:-rzp_live_Sph1MJlR9MqHml}
+        VITE_MEETING_NS: /meeting
+
+    container_name: lms-frontend
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 512M         # Was 256M — Nginx handles more concurrent connections + gzip
+        reservations:
+          memory: 64M
+    ports:
+      - "3000:80"
+    depends_on:
+      - backend
+    networks:
+      - lms-network
+
+  # ─────────────────────────────────────────────
+  # Certbot — SSL renewal
+  # ─────────────────────────────────────────────
+  certbot:
+    image: certbot/certbot
+    container_name: lms-certbot
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+    volumes:
+      - certbot_www:/var/www/certbot
+      - certbot_conf:/etc/letsencrypt
+    entrypoint: "/bin/sh -c 'trap exit TERM; while :; do certbot renew; sleep 12h & wait $${!}; done;'"
+
+volumes:
+  postgres_data:
+    driver: local
+  recordings_data:
+    driver: local
+  recordings_tmp:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=3g,uid=1000  # 3 GB RAM disk for live .ts chunks (10 concurrent 1-hr meetings)
+  certbot_www:
+  certbot_conf:
+
+networks:
+  lms-network:
+    driver: bridge

@@ -1,0 +1,39 @@
+/**
+ * Styles for recorder bot mode
+ * Hides UI elements that shouldn't appear in recordings
+ */
+
+.recorder-bot-session .meet-header,
+.recorder-bot-session .meet-header-left,
+.recorder-bot-session .meet-header-right,
+.recorder-bot-session .meet-timer,
+.recorder-bot-session .meet-batch-name,
+.recorder-bot-session .meet-class-title {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+.recorder-bot-session .meet-controls,
+.recorder-bot-session .media-control-bar {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+.recorder-bot-session .meet-panel,
+.recorder-bot-session .meet-chat-overlay,
+.recorder-bot-session .participants-sidebar {
+  display: none !important;
+}
+
+/* Keep only the video grid visible */
+.recorder-bot-session .meet-content-area {
+  width: 100% !important;
+  height: 100% !important;
+  padding: 0 !important;
+}
+
+.recorder-bot-session .tile-grid,
+.recorder-bot-session .screen-share-overlay {
+  width: 100% !important;
+  height: 100% !important;
+}

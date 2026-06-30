@@ -1,0 +1,299 @@
+
+Action: file_editor create /app/QueenAxe_VideoConferencing_kiro_Prompt.txt --file-text "==============================================================================
+ kiro BUILD PROMPT — QueenAxe Custom Lightweight Video Conferencing Platform
+ (mediasoup v3 SFU replacing Jitsi/Jibri, integrated into the QueenAxe LMS)
+==============================================================================
+PASTE THIS ENTIRE FILE INTO kiro. Read it fully before writing any code.
+Companion file: QueenAxe_VideoConferencing_BuildSpec.md (the authoritative,
+detailed spec — open it alongside this prompt; section refs below point to it).
+==============================================================================
+
+------------------------------------------------------------------------------
+ROLE & MISSION
+------------------------------------------------------------------------------
+You are a senior WebRTC + full-stack engineer. Build a production-grade, native
+(no-iframe) video conferencing module inside the EXISTING QueenAxe LMS,
+replacing Jitsi (frontend) and Jibri (recording). The engine is mediasoup v3
+(SFU). Reuse the existing JWT auth, Socket.IO connection, PostgreSQL DB, batch/
+class workflow, and recording-retention crons. Do NOT rebuild the LMS.
+
+Deliver an app that, when deployed, runs language classes of 50-70 participants
+on an 8 GB VPS at >=14-20 concurrent rooms (beat this via the optimizations
+below), with reliable server-side recording at 80-120 MB/hour.
+
+------------------------------------------------------------------------------
+ABSOLUTE RULES (do not deviate)
+------------------------------------------------------------------------------
+1. Engine = mediasoup v3 (>= 3.19.x). It runs IN-PROCESS in the existing Node
+   backend and reuses the existing Socket.IO server. No second service, no JVM,
+   no Redis (single node v1), no Go.
+2. RUNTIME = Node.js 22 LTS. mediasoup v3 REQUIRES Node >= 22. The deck says
+   Node 20 — that is WRONG. Use node:22-alpine.
+3. RECORDING CONTAINER: NEVER mux Opus into MP4. Record H.264 video with
+   `-c:v copy` + transcode audio `-c:a aac -b:a 128k` into a FRAGMENTED MP4
+   (`-movflags +frag_keyframe+empty_moov+default_base_moof+faststart`). The
+   deck's `-c:a libopus -> .mp4` is WRONG (broken audio + corrupt-on-crash).
+4. PRIMARY VIDEO CODEC = H.264 (profile-level-id 42e01f, packetization-mode 1).
+   VP8 second as fallback. Opus for audio (useinbandfec=1, usedtx=1). H.264 is
+   best for iOS/Safari and lets the recorder copy video without transcoding.
+5. announcedIp = the PUBLIC VPS IP (31.97.60.80). MANDATORY behind Docker NAT.
+   Validate on boot; exit if missing.
+6. Open UDP **and** TCP 40000-49999 inbound; transports use
+   enableUdp:true, enableTcp:true, preferUdp:true. Deploy coturn TURN by
+   default (3478 UDP/TCP + 5349/443 TLS) and pass iceServers to clients.
+7. Keep ALL existing LMS behavior: JWT + user_sessions single-session check,
+   demo_expires_at guard, unit consumption, batch chat, Razorpay, H5P, study
+   materials, and the existing recording-retention crons (48h delete, 20/batch).
+8. Build as an INTEGRATION into the existing codebase, but isolate ALL
+   engine-specific logic in mediasoupService.js + recordingService.js +
+   meetingState.js + meetingSocket.js so the engine is swappable later.
+9. Feature set = EXACTLY the deck's set (no whiteboard/polls/breakout/captions).
+10. Every interactive UI element gets a unique data-testid. No emoji icons —
+    use lucide-react / FontAwesome. Dark meeting theme; never dark-on-dark text.
+
+------------------------------------------------------------------------------
+RESEARCH-FIRST PROTOCOL (do this before coding)
+------------------------------------------------------------------------------
+You MUST web-search current docs (these change) and pin versions, because this
+prompt's API names must match the installed version:
+- `npm view mediasoup version` and `npm view mediasoup-client version` -> pin
+  SAME major on server+client. Confirm Node satisfies mediasoup `engines`.
+- mediasoup v3 official docs: Worker, Router, WebRtcTransport, Producer,
+  Consumer, PlainTransport, AudioLevelObserver, simulcast/scalabilityMode.
+- mediasoup-client docs: Device, createSendTransport/createRecvTransport,
+  transport 'connect'/'produce' events, produce({encodings,codecOptions}),
+  consume(), setPreferredLayers().
+- MediaPipe Selfie Segmentation current package + API.
+- FFmpeg fragmented MP4 flags + SDP RTP input from mediasoup PlainTransport.
+- coturn turnserver.conf production example (external-ip, realm, relay range).
+Cross-check every API call against the live docs of the pinned version. If an
+API name in this prompt differs from the installed version, FOLLOW THE DOCS.
+
+------------------------------------------------------------------------------
+EXISTING STACK (do not change its core)
+------------------------------------------------------------------------------
+Backend: Node + Express 5 + PostgreSQL 15 + Socket.IO 4 (single Dockerized
+process, port 5001). Auth: jsonwebtoken + bcryptjs + user_sessions token-hash
+single-session. node-cron jobs. Razorpay live. Local file storage
+(/app/uploads, /app/class-recordings) served with HTTP range support.
+Frontend: React 19 + Vite + Tailwind 4 + React Router v7 + Zustand + Axios +
+Socket.IO client + React Hot Toast. Axios has Bearer-JWT interceptor; token in
+localStorage. authStore (Zustand). Role-based routing (student/teacher/admin/
+sub_admin; sub_admin == admin).
+DB domains: users, user_sessions, batches, batch_students/teachers,
+live_classes, class_participants, class_recordings, class_unit_consumption,
+payments, demo_requests, batch_chat_messages, h5p_*, study_materials, etc.
+
+------------------------------------------------------------------------------
+TARGET ARCHITECTURE
+------------------------------------------------------------------------------
+Single Node 22 process:
+  Express(/api)  +  Socket.IO(default '/' = existing chat/presence;
+                                new namespace '/meeting' = SFU signalling)
+  + Meeting Core (NEW, isolated):
+      mediasoupService.js  -> worker pool (1/core), router per room,
+                              transports/producers/consumers, AudioLevelObserver
+      meetingSocket.js     -> '/meeting' handlers (thin; JWT middleware)
+      recordingService.js  -> PlainTransport per producer -> FFmpeg child -> MP4
+      meetingState.js      -> in-memory rooms/peers/handQueue/waiting maps
+Media path: browser <-SRTP/DTLS/ICE over UDP|TCP 40000-49999-> mediasoup
+(forward only, no decode). Recorder: router PlainTransport -> loopback RTP ->
+FFmpeg -> /app/class-recordings/{classId}_{ts}.mp4.
+
+------------------------------------------------------------------------------
+EFFICIENCY OPTIMIZATIONS (MANDATORY — these beat the 14-20 room target)
+------------------------------------------------------------------------------
+- Students join CAMERA OFF by default (system_settings.meeting_default_camera_off
+  = true). Teacher video + screen-share is the focus.
+- AudioLevelObserver per router -> forward only top-N (default 6) active-speaker
+  videos; emit `activeSpeakers`.
+- Client PAUSES consumers for off-screen/minimized tiles (consumer.pause +
+  `pauseConsumer` signal). Paginate tile grid (12/page).
+- Simulcast layer by layout: grid -> spatialLayer 0/1; pinned/active/screen ->
+  spatialLayer 2. Never send 720p to a 49-tile grid.
+- Auto-drop to spatialLayer 0 when navigator.connection.downlink < 1 Mbps.
+- Per-role initialAvailableOutgoingBitrate (teacher ~1.5-2 Mbps, student
+  ~0.5 Mbps). Cap maxIncomingBitrate (1.5 Mbps default).
+- One room = one router on one (least-loaded) worker. Close empty routers and
+  FFmpeg immediately; cron sweeps orphans every 15 min.
+
+------------------------------------------------------------------------------
+mediasoup CONFIG (see BuildSpec sec.7-8 for full code)
+------------------------------------------------------------------------------
+mediaCodecs order: H.264 (42e01f, packetization-mode 1, x-google-start-bitrate
+1000) FIRST, then VP8, plus Opus (useinbandfec=1, usedtx=1).
+Teacher encodings (publish): 
+  r0 scaleResolutionDownBy 4 maxBitrate 150k (180p)
+  r1 scaleResolutionDownBy 2 maxBitrate 500k (360p)
+  r2 scaleResolutionDownBy 1 maxBitrate 1200k (720p)  -- scalabilityMode L1T3
+getUserMedia video: 1280x720@30. Screen: 1080p@5-15fps, contentHint 'detail',
+~2.5 Mbps. Worker count = os.availableParallelism()||cpus().length.
+WebRtcTransport: listenIps[{ip:0.0.0.0, announcedIp: PUBLIC_IP}],
+enableUdp/enableTcp true, preferUdp true, initialAvailableOutgoingBitrate
+1_000_000, maxIncomingBitrate from env. PlainTransport listenIp 127.0.0.1,
+rtcpMux:false, comedia:false.
+
+------------------------------------------------------------------------------
+SIGNALLING CONTRACT (Socket.IO '/meeting', JWT-auth middleware, acked events)
+------------------------------------------------------------------------------
+Client->Server (ack): createRoom{classId}->{roomId,rtpCapabilities};
+joinRoom{classId}->{rtpCapabilities,peers,existingProducers,inWaitingRoom};
+getRtpCapabilities; createWebRtcTransport{direction}->{id,iceParameters,
+iceCandidates,dtlsParameters,iceServers}; connectWebRtcTransport{transportId,
+dtlsParameters}; produce{transportId,kind,rtpParameters,appData:{source}}->
+{producerId}; consume{transportId,producerId,rtpCapabilities}->consumerParams;
+resumeConsumer; pauseConsumer; pauseProducer/resumeProducer/closeProducer;
+setPreferredLayers{consumerId,spatialLayer,temporalLayer}; raiseHand/lowerHand;
+muteParticipant{targetUserId}; removeParticipant; admitWaiting/denyWaiting;
+startScreenShare/stopScreenShare; startRecording/stopRecording{classId};
+endClass{classId}.
+Server->Client: newProducer; producerClosed; peerJoined/peerLeft;
+activeSpeakers; handQueueUpdate; forcedMute; waitingRoomUpdate; admitted/denied;
+screenShareStarted/stopped; recordingStateChanged; classEnded.
+Auth per event: createRoom/endClass/mute/remove/admit/deny/startRecording ->
+teacher|admin (sub_admin==admin). joinRoom -> enrolled member; demo check.
+Validate room membership before every produce/consume.
+Reconnect: re-getRtpCapabilities -> recreate transports -> re-produce -> re-
+consume existingProducers; server handles same-user re-join idempotently.
+
+------------------------------------------------------------------------------
+RECORDING PIPELINE (BuildSpec sec.11)
+------------------------------------------------------------------------------
+On startRecording (idempotent; respect system_settings.recordings_enabled):
+for the teacher cam + mic + active screen-share producers:
+  router.createPlainTransport(127.0.0.1, rtcpMux:false) -> consume(producerId,
+  router.rtpCapabilities, paused:true) -> connect to FFmpeg RTP ports -> build
+  SDP -> spawn FFmpeg -> consumer.resume().
+FFmpeg: -protocol_whitelist file,pipe,udp,rtp -i input.sdp -map 0:v:0 -c:v copy
+  -map 0:a:0 -c:a aac -b:a 128k
+  -movflags +frag_keyframe+empty_moov+default_base_moof+faststart -f mp4
+  /app/class-recordings/{classId}_{ts}.mp4
+Default record policy = teacher cam + teacher mic + screen-share (NOT every
+student tile). DB: INSERT class_recordings(status recording->completed,
+recording_provider='mediasoup', ffmpeg_pid, file_size, duration). stop = SIGTERM
+-> trailer flush -> update row -> close transports. On backend restart, mark
+stale status='recording' rows as interrupted; clean partial files.
+Provide RECORDER_BACKEND=ffmpeg|gstreamer switch (ship ffmpeg). Keep existing
+crons + GET /class-recordings/:file range serving unchanged.
+
+------------------------------------------------------------------------------
+FRONTEND (BuildSpec sec.12-13)
+------------------------------------------------------------------------------
+NEW: features/meeting/{MeetingRoom,TileGrid,ParticipantTile,MediaControlBar,
+ScreenShareOverlay,PiPWindow,RaiseHandQueue,WaitingRoomPanel,ParticipantsList,
+BatchChatOverlay,NetworkQualityIndicator,BackgroundBlurToggle}.jsx
+hooks/{useMeeting,useBackgroundBlur,usePiP}.js ; stores/meetingStore.js
+MODIFY: pages/LiveClassPage.jsx + pages/TeacherLiveClassPage.jsx (remove Jitsi
+iframe, mount <MeetingRoom>); services/socket.js (connect '/meeting',
+promisified ack emitters). REMOVE @jitsi/react-sdk.
+useMeeting: connect -> joinRoom -> device.load -> send+recv transports ->
+produce (teacher/unmuted) -> consume existing + newProducer -> apply layer/
+pause optimizations -> teardown on classEnded/leave.
+Background blur: getUserMedia(1280x720@30) -> hidden video -> canvas @30fps ->
+@mediapipe/selfie_segmentation onResults composite (blur bg, destination-in
+mask, destination-over person) -> canvas.captureStream(30) ->
+producer.replaceTrack; toggle-off restores originalTrack. Slider 4-20px
+(default 10), persist in localStorage; mobile perf warning.
+PiP: feature-detect documentPictureInPicture / requestPictureInPicture AND
+desktop viewport; hide otherwise.
+UI: Google-Meet dark theme (solid #0E1116 bg, high-contrast text, accent
+speaking ring + record dot); responsive grid 1->2x2->...->7x7 with smooth
+transitions; pill control buttons with hover micro-animations; keyboard
+shortcuts (m/e/d); data-testid on every control & tile (e.g. meeting-mute-btn,
+meeting-leave-btn, tile-{userId}, raise-hand-btn, admit-waiting-{userId}).
+
+------------------------------------------------------------------------------
+DATABASE MIGRATION 008_mediasoup.sql (BuildSpec sec.14)
+------------------------------------------------------------------------------
+CREATE TABLE mediasoup_rooms(id, room_id UNIQUE 'class-{classId}', live_class_id
+FK, batch_id FK, router_id, worker_pid, is_recording, recording_path,
+participant_count, created_at, closed_at) + 2 indexes.
+ALTER live_classes ADD mediasoup_room_id, mediasoup_router_id (KEEP
+jitsi_room_name until cutover).
+ALTER class_recordings ADD recording_provider DEFAULT 'mediasoup', ffmpeg_pid.
+INSERT system_settings keys: mediasoup_worker_count(0), mediasoup_announced_ip,
+mediasoup_max_incoming_bitrate(1500000), turn_enabled(true),
+meeting_default_camera_off(true), meeting_active_speaker_count(6),
+meeting_tiles_per_page(12) ON CONFLICT DO NOTHING.
+All other 36 tables unchanged.
+
+------------------------------------------------------------------------------
+REST CHANGES (BuildSpec sec.15)
+------------------------------------------------------------------------------
+MODIFY POST /api/live-classes/:id/join -> returns {mediasoup_room_id,
+rtpCapabilities} (was jitsi_room_name); ensures room created + status='live'.
+MODIFY POST /api/live-classes/:id/stop-recording -> recordingService.stop.
+REMOVE POST /api/recordings/jibri-upload. Everything else unchanged.
+
+------------------------------------------------------------------------------
+DOCKER / DEPLOY (BuildSpec sec.17-18)
+------------------------------------------------------------------------------
+backend/Dockerfile: builder = node:22-alpine + apk python3 make g++
+linux-headers openssl-dev; npm ci (compiles mediasoup). production =
+node:22-alpine + apk openssl ffmpeg. docker-compose backend: publish
+5001 + 40000-49999/udp + 40000-49999/tcp; env MEDIASOUP_ANNOUNCED_IP=
+${VPS_PUBLIC_IP}, MIN/MAX_PORT, WORKERS=0, MAX_INCOMING_BITRATE,
+RECORDER_BACKEND. Prefer network_mode: host on single VPS for clean ICE; else
+the published ranges + announcedIp. Add coturn service (turnserver.conf with
+external-ip=PUBLIC_IP, realm, relay range). Remove all JITSI_*/JIBRI_* env and
+VITE_JITSI_DOMAIN. nginx unchanged (proxy /api,/socket.io,/class-recordings,
+/uploads; WS upgrade for /socket.io). Startup: postgres -> backend(migrate 008,
+init workers) -> frontend. FIREWALL: open UDP+TCP 40000-49999 and 3478/5349
+BEFORE testing media.
+
+------------------------------------------------------------------------------
+SECURITY (BuildSpec sec.16)
+------------------------------------------------------------------------------
+'/meeting' namespace middleware verifies JWT (handshake.auth.token), loads user,
+enforces is_active + is_demo/demo_expires_at + single-session token-hash; same
+error codes (SESSION_INVALIDATED/DEMO_EXPIRED/ACCOUNT_DEACTIVATED). Authorize
+each event by role + batch enrollment. Cap producers per peer (1 cam+1 mic+1
+screen). DTLS/SRTP media; WSS signalling; CORS limited to FRONTEND_URL. Auth is
+an integration — follow the existing auth pattern exactly; do not invent a new
+scheme.
+
+------------------------------------------------------------------------------
+REMOVE (Jitsi/Jibri teardown)
+------------------------------------------------------------------------------
+Delete JibriPoolService.js, jibri/finalize.sh, /api/recordings/jibri-upload,
+@jitsi/react-sdk, Jitsi iframe code, env: JITSI_DOMAIN/APP_ID/APP_SECRET,
+JIBRI_HOST/FINALIZE_SECRET, VITE_JITSI_DOMAIN. Drop jitsi_room_name only after
+confirming no active Jitsi classes (later migration).
+
+------------------------------------------------------------------------------
+BUILD ORDER (5 weeks; BuildSpec sec.21)
+------------------------------------------------------------------------------
+PHASE 1 (3w) Core Media: Node22+mediasoup build, worker pool, Docker UDP/TCP +
+coturn + announcedIp validation; WebRtcTransport + DTLS/ICE over '/meeting' +
+JWT mw; Producer/Consumer + H264 simulcast + AudioLevelObserver; MeetingRoom +
+TileGrid + ParticipantTile (paginated, speaking ring); MediaControlBar +
+RaiseHandQueue + WaitingRoomPanel + mute/remove; screen share + overlay (iOS
+Safari 15.4 test); PiP (feature-detected); background blur; low-bandwidth +
+network indicator; BatchChatOverlay; wire LiveClassPage/TeacherLiveClassPage +
+remove Jitsi; cross-browser QA.
+PHASE 2 (2w) Recording & Integration: recordingService (PlainTransport+FFmpeg
+H264 copy + AAC fragmented MP4); RTP->MP4 validation + crash safety + size
+benchmark (80-120 MB/hr); class_recordings integration; migration 008; class
+status sync (endClass->completed->broadcast->unit deduction in cron); batch-
+linked rooms + demo lifecycle; 48h retention verify; remove all Jibri; E2E QA
+(iOS Safari/Android Chrome, playback, cleanup, demo, load test).
+
+------------------------------------------------------------------------------
+DEFINITION OF DONE (BuildSpec sec.20,22)
+------------------------------------------------------------------------------
+- All functional criteria pass on Desktop Chrome/Edge/FF/Safari15+, Android
+  Chrome 72+, iOS Safari 15.4+.
+- Idle media RAM <=650MB; ~8-10MB/user; cold start <3s; >=14-20 rooms@~30 on
+  8GB; recordings valid+seekable MP4 (even on abrupt stop), 80-120 MB/hr.
+- With audio-first+active-speaker+last-N, demonstrate beating 14-20 rooms
+  (target 25-40 listener-heavy rooms); document measured RAM/CPU/bandwidth.
+- Zero LMS regressions (auth, demo, units, payments, chat, H5P, materials,
+  retention). All Jibri/Jitsi removed. coturn works for UDP-blocked clients.
+- data-testid on every interactive meeting element. Run automated UI +
+  integration tests before declaring done.
+
+Build it exactly as specified. Where a live API differs from this prompt,
+follow the pinned-version official docs and keep the behavior identical.
+==============================================================================
+"
+Observation: Create successful: /app/QueenAxe_VideoConferencing_kiro_Prompt.txt

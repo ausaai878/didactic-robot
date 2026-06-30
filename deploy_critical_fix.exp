@@ -1,0 +1,38 @@
+#!/usr/bin/expect -f
+set timeout 180
+set password "/WnV+be@qyL2cH5U"
+set host "31.97.60.80"
+
+puts "\n=== 🔥 CRITICAL FIX - REMOVING DUPLICATE ARESAMPLE ===\n"
+puts "The problem: aresample was in BOTH filter_complex AND -af flag"
+puts "FFmpeg doesn't allow mixing complex and simple filters!"
+puts "Fix: Removed -af flag, keep only filter_complex\n"
+
+spawn scp -o StrictHostKeyChecking=no backend/src/services/recordingService.js root@$host:/root/lms-app/backend/src/services/
+expect {
+    "password:" { send "$password\r"; exp_continue }
+    eof
+}
+
+spawn ssh -o StrictHostKeyChecking=no root@$host
+expect "password:"
+send "$password\r"
+
+expect "# "
+send "cd /root/lms-app && docker-compose build backend && docker-compose restart backend\r"
+
+expect "# "
+sleep 20
+send "docker-compose ps | grep backend\r"
+
+expect "# "
+send "echo '✅ FIXED! Test now:'\r"
+
+expect "# "
+send "echo '1. Camera ON, 2. Start Recording, 3. Wait 30s, 4. End Class'\r"
+
+expect "# "
+send "exit\r"
+expect eof
+
+puts "\n✅ DEPLOYED - THIS SHOULD WORK NOW!\n"

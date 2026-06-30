@@ -1,0 +1,93 @@
+#!/usr/bin/expect -f
+set timeout 300
+set password "/WnV+be@qyL2cH5U"
+set host "31.97.60.80"
+
+puts "\n=== 🔥 DEPLOYING FINAL FIXES ===\n"
+puts "Critical fixes:"
+puts "  1. Screen audio: restrictOwnAudio=false (Chrome was blocking it!)"
+puts "  2. Recording: Capture ALL video producers (not just specific sources)"
+puts "  3. Simpler logic: Record everything, don't filter\n"
+
+# Upload files
+puts "📦 Uploading frontend fix...\n"
+spawn scp -o StrictHostKeyChecking=no frontend/src/hooks/useMeeting.js root@$host:/root/lms-app/frontend/src/hooks/
+expect {
+    "password:" { send "$password\r"; exp_continue }
+    eof
+}
+
+puts "\n📦 Uploading backend fix...\n"
+spawn scp -o StrictHostKeyChecking=no backend/src/services/recordingService.js root@$host:/root/lms-app/backend/src/services/
+expect {
+    "password:" { send "$password\r"; exp_continue }
+    eof
+}
+
+puts "\n🔧 Rebuilding...\n"
+spawn ssh -o StrictHostKeyChecking=no root@$host
+expect "password:"
+send "$password\r"
+
+expect "# "
+send "cd /root/lms-app\r"
+
+expect "# "
+send "echo 'Building frontend...'\r"
+
+expect "# "
+send "docker-compose build frontend 2>&1 | grep -E 'Building|Built|FINISHED'\r"
+
+expect "# "
+sleep 2
+send "echo 'Building backend...'\r"
+
+expect "# "
+send "docker-compose build backend 2>&1 | grep -E 'Building|Built|FINISHED'\r"
+
+expect "# "
+sleep 2
+send "docker-compose up -d\r"
+
+expect "# "
+sleep 15
+send "docker-compose ps | grep -E 'backend|frontend'\r"
+
+expect "# "
+send "echo '\n✅ DEPLOYED - TEST NOW'\r"
+
+expect "# "
+send "echo '\nFor screen audio:'\r"
+
+expect "# "
+send "echo '1. Share screen'\r"
+
+expect "# "
+send "echo '2. Check \"Share audio\" in browser dialog'\r"
+
+expect "# "
+send "echo '3. Browser console should show: restrictOwnAudio: false'\r"
+
+expect "# "
+send "echo '\nFor recording:'\r"
+
+expect "# "
+send "echo '1. Turn camera ON'\r"
+
+expect "# "
+send "echo '2. Start recording'\r"
+
+expect "# "
+send "echo '3. Wait 30 seconds'\r"
+
+expect "# "
+send "echo '4. End class'\r"
+
+expect "# "
+send "echo '5. Recording should appear within 10 seconds'\r"
+
+expect "# "
+send "exit\r"
+expect eof
+
+puts "\n✅ DONE!\n"

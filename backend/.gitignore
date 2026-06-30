@@ -1,0 +1,9 @@
+node_modules/
+.env
+uploads/*
+!uploads/.gitkeep
+class-recordings/*
+!class-recordings/.gitkeep
+chat_data/
+*.log
+.DS_Store

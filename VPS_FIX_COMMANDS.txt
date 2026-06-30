@@ -1,0 +1,65 @@
+═══════════════════════════════════════════════════════════════════
+   COPY AND PASTE THESE COMMANDS DIRECTLY INTO YOUR VPS SSH SESSION
+═══════════════════════════════════════════════════════════════════
+
+1. SSH into your VPS:
+   ssh root@31.97.60.80
+   (password: /WnV+be@qyL2cH5U)
+
+2. Then run these commands one by one:
+
+# Go to project directory
+cd /opt/language-lms
+
+# Stop the backend
+docker compose stop backend
+
+# Remove macOS metadata files that are causing the crash
+find backend/src/migrations -name "._*" -type f -delete
+find backend/src/config/migrations -name "._*" -type f -delete
+
+# Fix DB_HOST in .env (change localhost to postgres)
+sed -i 's/DB_HOST=localhost/DB_HOST=postgres/g' backend/.env
+
+# Verify the change
+grep "DB_HOST" backend/.env
+
+# Now edit server.js to disable migrations
+# Find line 295 and comment it out, replace with simple startup
+cat > /tmp/server_fix.sh << 'ENDFIX'
+cd /opt/language-lms/backend/src
+cp server.js server.js.backup
+sed -i '295s/^runMigrations().then(async () => {/\/\/ MIGRATIONS DISABLED - Using master-schema.sql directly\n(async () => {/' server.js
+sed -i '362,366s/^/\/\/ /' server.js
+ENDFIX
+
+bash /tmp/server_fix.sh
+
+# Start the backend
+cd /opt/language-lms
+docker compose up -d backend
+
+# Wait a moment for startup
+sleep 10
+
+# Check the logs (should not show migration errors now)
+docker compose logs --tail=50 backend
+
+# Check container status
+docker compose ps
+
+# Test the API
+curl http://localhost:5001/api/health
+
+═══════════════════════════════════════════════════════════════════
+
+Expected result:
+- Backend container should show "Up" status (not "Restarting")
+- Logs should NOT show "Migration ._001_core_columns.sql failed"
+- Health check should return: {"status":"ok","message":"Language LMS API is running"}
+
+Then test login at: https://web.queenaxe.com/login
+Email: admin@queenaxe.com
+Password: admin123
+
+═══════════════════════════════════════════════════════════════════

@@ -1,0 +1,64 @@
+#!/usr/bin/expect -f
+set timeout 300
+set password "/WnV+be@qyL2cH5U"
+set host "31.97.60.80"
+
+puts "\n=== 🚀 DEPLOYING MEETING & MOBILE SHARE SYNC FIXES ===\n"
+
+# 1. Upload frontend/src/hooks/useMeeting.js
+puts "📦 Uploading frontend/src/hooks/useMeeting.js..."
+spawn scp -o StrictHostKeyChecking=no frontend/src/hooks/useMeeting.js root@$host:/root/lms-app/frontend/src/hooks/
+expect {
+    "password:" { send "$password\r"; exp_continue }
+    "Permission denied" { puts "❌ Incorrect password!"; exit 1 }
+    eof
+}
+
+# 2. SSH to rebuild frontend container
+puts "\n🔧 Rebuilding frontend on VPS...\n"
+spawn ssh -o StrictHostKeyChecking=no root@$host
+expect {
+    "password:" { send "$password\r" }
+    "Permission denied" { puts "❌ Incorrect password!"; exit 1 }
+}
+
+expect {
+    "# " { send "cd /root/lms-app\r" }
+}
+
+expect {
+    "# " { send "echo 'Rebuilding frontend container...'\r" }
+}
+
+expect {
+    "# " { send "docker-compose build frontend 2>&1 | grep -E 'Building|Built|FINISHED'\r" }
+}
+
+expect {
+    "# " {
+        sleep 2
+        send "docker-compose up -d\r"
+    }
+}
+
+expect {
+    "# " {
+        sleep 5
+        send "docker-compose ps\r"
+    }
+}
+
+expect {
+    "# " {
+        send "echo '\n✅ DEPLOYMENT COMPLETE!'\r"
+    }
+}
+
+expect {
+    "# " {
+        send "exit\r"
+    }
+}
+expect eof
+
+puts "\n🎉 Done!\n"

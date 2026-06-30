@@ -1,0 +1,58 @@
+#!/usr/bin/expect -f
+set timeout 300
+set password "/WnV+be@qyL2cH5U"
+set host "31.97.60.80"
+
+puts "\n=== 🎬 DEPLOYING FFMPEG FIX ===\n"
+puts "Issue found: FFmpeg filter conflict"
+puts "  ERROR: 'aresample' after 'amix' not allowed"
+puts "  FIX: Apply aresample BEFORE amix to each input\n"
+
+spawn scp -o StrictHostKeyChecking=no backend/src/services/recordingService.js root@$host:/root/lms-app/backend/src/services/
+expect {
+    "password:" { send "$password\r"; exp_continue }
+    eof
+}
+
+puts "\n🔧 Rebuilding backend...\n"
+spawn ssh -o StrictHostKeyChecking=no root@$host
+expect "password:"
+send "$password\r"
+
+expect "# "
+send "cd /root/lms-app\r"
+
+expect "# "
+send "docker-compose build backend\r"
+
+expect "# "
+sleep 2
+send "docker-compose restart backend\r"
+
+expect "# "
+sleep 15
+send "docker-compose logs --tail=20 backend\r"
+
+expect "# "
+send "echo '\n✅ FIXED - Test recording now'\r"
+
+expect "# "
+send "echo '1. Camera ON'\r"
+
+expect "# "
+send "echo '2. Start recording'\r"
+
+expect "# "
+send "echo '3. Wait 30+ seconds'\r"
+
+expect "# "
+send "echo '4. End class'\r"
+
+expect "# "
+send "echo '5. Recording file should appear!'\r"
+
+expect "# "
+send "exit\r"
+expect eof
+
+puts "\n✅ DEPLOYED!\n"

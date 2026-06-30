@@ -1,0 +1,62 @@
+#!/usr/bin/expect -f
+set timeout 300
+set password "/WnV+be@qyL2cH5U"
+set host "31.97.60.80"
+
+puts "\n=== 🛠️  RESOLVING CONTAINER CONFLICTS & STARTING SERVICES ===\n"
+
+spawn ssh -o StrictHostKeyChecking=no root@$host
+expect {
+    "password:" { send "$password\r" }
+    "Permission denied" { puts "❌ Incorrect password!"; exit 1 }
+}
+
+expect {
+    "# " { send "cd /root/lms-app\r" }
+}
+
+expect {
+    "# " { send "echo 'Stopping all containers and removing orphans...'\r" }
+}
+
+expect {
+    "# " { send "docker-compose down --remove-orphans\r" }
+}
+
+expect {
+    "# " { send "echo 'Explicitly removing conflicting lms-coturn container...'\r" }
+}
+
+expect {
+    "# " { send "docker rm -f lms-coturn 2>/dev/null || true\r" }
+}
+
+expect {
+    "# " { send "echo 'Starting all containers...'\r" }
+}
+
+expect {
+    "# " { send "docker-compose up -d\r" }
+}
+
+expect {
+    "# " {
+        sleep 5
+        send "docker-compose ps\r"
+    }
+}
+
+expect {
+    "# " {
+        send "echo '\n✅ ALL SERVICES STARTED!'\r"
+    }
+}
+
+expect {
+    "# " {
+        send "exit\r"
+    }
+}
+expect eof
+
+puts "\n🎉 Done!\n"

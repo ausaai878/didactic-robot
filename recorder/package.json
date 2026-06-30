@@ -1,0 +1,10 @@
+{
+  "name": "lms-recorder-service",
+  "version": "1.0.0",
+  "description": "Lightweight recording service using system Chromium",
+  "main": "recorder-service.js",
+  "dependencies": {
+    "express": "^5.0.0",
+    "playwright-core": "^1.40.0"
+  }
+}

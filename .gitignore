@@ -1,0 +1,68 @@
+# Dependencies
+node_modules/
+
+# Environment files
+.env
+.env.local
+.env.production
+.env.testing
+
+# Build outputs
+dist/
+build/
+
+# Logs
+*.log
+logs/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Sensitive files
+razorpayapikeytestmode.csv
+*.pem
+*.key
+
+# Backups
+*.tar.gz
+*.zip
+*.sql
+!backend/src/config/*.sql
+
+# Old deployment files (use deploy-local/ and server-scripts/ instead)
+deploy.sh
+ssh-deploy.sh
+push-to-vps.sh
+cleanup-for-production.sh
+setup-database.sh
+run-migrations.sh
+
+# Documentation (keep only README.md)
+DEPLOYMENT_SUMMARY.md
+FEATURE_ACCESS_GUIDE.md
+FUNCTIONAL_ANALYSIS_REPORT.md
+
+# Uploads
+backend/uploads/*
+!backend/uploads/.gitkeep
+backend/class-recordings/*
+!backend/class-recordings/.gitkeep
+
+# Chat data
+backend/chat_data/
+
+# Temporary files
+*.tmp
+*.temp
+
+# Deployment archives
+deploy.tar.gz
+CASHFREE_TEST_CREDENTIALS.txt
+apk_builds/

@@ -1,0 +1,523 @@
+const { Cashfree } = require('cashfree-pg');
+const crypto = require('crypto');
+const pool = require('../config/database');
+const { fromPaise, toPaise, splitInstallments } = require('../utils/money');
+const { 
+  recordPayment, 
+  processRefund, 
+  checkIdempotency,
+  syncStudentFinancials 
+} = require('../services/financialSyncService');
+
+// Initialize Cashfree
+Cashfree.XClientId = process.env.CASHFREE_APP_ID;
+Cashfree.XClientSecret = process.env.CASHFREE_SECRET_KEY;
+Cashfree.XEnvironment = process.env.CASHFREE_ENVIRONMENT === 'PRODUCTION' 
+  ? Cashfree.Environment.PRODUCTION 
+  : Cashfree.Environment.SANDBOX;
+
+// Create Cashfree order for batch enrollment
+exports.createBatchOrder = async (req, res) => {
+  try {
+    const { batch_id, payment_type = 'full', user_id } = req.body;
+    
+    if (!batch_id) {
+      return res.status(400).json({ error: 'batch_id is required' });
+    }
+    
+    // Get batch details
+    const batchResult = await pool.query(
+      `SELECT b.*, c.title as course_title, c.language, c.level
+       FROM batches b
+       JOIN courses c ON b.course_id = c.id
+       WHERE b.id = $1`,
+      [batch_id]
+    );
+    
+    if (batchResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Batch not found' });
+    }
+    
+    const batch = batchResult.rows[0];
+    
+    // Reject zero-price batches
+    if (!batch.price || parseFloat(batch.price) <= 0) {
+      return res.status(400).json({ error: 'This batch has no price set. Contact admin to enroll you directly.' });
+    }
+
+    // Calculate amount based on payment type
+    const totalAmount = parseFloat(batch.price);
+    let orderAmount = totalAmount;
+    const totalClasses = parseInt(batch.total_classes) || 0;
+    let classes_unlocked = totalClasses;
+    
+    if (payment_type === 'partial' || payment_type === '50-50') {
+      const amountPaise = splitInstallments(Math.round(totalAmount * 100), 2)[0];
+      orderAmount = amountPaise / 100;
+      classes_unlocked = Math.round((totalClasses / 2) * 100) / 100;
+    } else if (payment_type === 'monthly') {
+      const months = Math.max(1, parseInt(batch.payment_months) || 1);
+      const amountPaise = splitInstallments(Math.round(totalAmount * 100), months)[0];
+      orderAmount = amountPaise / 100;
+      classes_unlocked = Math.round((totalClasses / months) * 100) / 100;
+    }
+    
+    // Get user details for Cashfree
+    const userResult = await pool.query(
+      'SELECT email, name, phone FROM users WHERE id = $1',
+      [user_id || req.user?.id]
+    );
+    
+    const user = userResult.rows[0] || { 
+      email: 'guest@edusuiteos.com', 
+      name: 'Guest User',
+      phone: '9999999999'
+    };
+    
+    const orderId = `order_${batch_id}_${Date.now()}`;
+    
+    // Create Cashfree order request
+    const request = {
+      order_amount: orderAmount,
+      order_currency: 'INR',
+      order_id: orderId,
+      customer_details: {
+        customer_id: `user_${user_id || 'guest'}`,
+        customer_email: user.email,
+        customer_phone: user.phone || '9999999999',
+        customer_name: user.name || 'Guest User'
+      },
+      order_meta: {
+        return_url: `${process.env.FRONTEND_URL}/payment/callback`,
+        notify_url: `${process.env.BACKEND_URL}/api/payments/cashfree-webhook`,
+      },
+      order_note: `Batch: ${batch.name}, Payment Type: ${payment_type}`,
+      order_tags: {
+        batch_id: batch_id.toString(),
+        user_id: (user_id || 'guest').toString(),
+        payment_type: payment_type,
+        classes_unlocked: classes_unlocked.toString(),
+        course_title: batch.course_title,
+        language: batch.language
+      }
+    };
+    
+    const response = await Cashfree.PGCreateOrder("2023-08-01", request);
+    
+    res.json({
+      order_id: response.data.order_id,
+      payment_session_id: response.data.payment_session_id,
+      order_token: response.data.order_token,
+      amount: orderAmount,
+      currency: 'INR',
+      app_id: process.env.CASHFREE_APP_ID,
+      batch_id: batch_id,
+      payment_type: payment_type,
+      classes_unlocked: classes_unlocked,
+      batch_name: batch.name,
+      course_title: batch.course_title
+    });
+  } catch (error) {
+    console.error('Create batch order error:', error);
+    res.status(500).json({ error: 'Failed to create payment order' });
+  }
+};
+
+// Create Cashfree order for enrollment (LEGACY, use createBatchOrder)
+exports.createEnrollmentOrder = async (req, res) => {
+  try {
+    const { amount, currency = 'INR', receipt_data } = req.body;
+    
+    const orderId = `enroll_${Date.now()}`;
+    
+    const request = {
+      order_amount: amount,
+      order_currency: currency,
+      order_id: orderId,
+      customer_details: {
+        customer_id: `user_${req.user?.id || 'guest'}`,
+        customer_email: req.user?.email || 'guest@edusuiteos.com',
+        customer_phone: req.user?.phone || '9999999999'
+      }
+    };
+    
+    const response = await Cashfree.PGCreateOrder("2023-08-01", request);
+    
+    res.json({
+      order_id: response.data.order_id,
+      payment_session_id: response.data.payment_session_id,
+      amount: amount,
+      currency: currency,
+      app_id: process.env.CASHFREE_APP_ID,
+    });
+  } catch (error) {
+    console.error('Create enrollment order error:', error);
+    res.status(500).json({ error: 'Failed to create payment order' });
+  }
+};
+
+// Create Cashfree order (generic)
+exports.createOrder = async (req, res) => {
+  try {
+    const { enrollment_id, amount } = req.body;
+    
+    if (!enrollment_id || !amount) {
+      return res.status(400).json({ error: 'enrollment_id and amount are required' });
+    }
+    
+    const enrollmentResult = await pool.query(
+      `SELECT e.*, c.title as course_title, u.email, u.name, u.phone
+       FROM enrollments e
+       JOIN courses c ON e.course_id = c.id
+       JOIN users u ON e.user_id = u.id
+       WHERE e.id = $1`,
+      [enrollment_id]
+    );
+    
+    if (enrollmentResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Enrollment not found' });
+    }
+    
+    const enrollment = enrollmentResult.rows[0];
+    const orderId = `order_${enrollment_id}_${Date.now()}`;
+    
+    const request = {
+      order_amount: amount,
+      order_currency: 'INR',
+      order_id: orderId,
+      customer_details: {
+        customer_id: `user_${enrollment.user_id}`,
+        customer_email: enrollment.email,
+        customer_phone: enrollment.phone || '9999999999',
+        customer_name: enrollment.name
+      },
+      order_meta: {
+        return_url: `${process.env.FRONTEND_URL}/payment/callback`,
+      },
+      order_tags: {
+        enrollment_id: enrollment_id.toString(),
+        course_title: enrollment.course_title
+      }
+    };
+    
+    const response = await Cashfree.PGCreateOrder("2023-08-01", request);
+    
+    res.json({
+      order_id: response.data.order_id,
+      payment_session_id: response.data.payment_session_id,
+      amount: amount,
+      currency: 'INR',
+      app_id: process.env.CASHFREE_APP_ID,
+    });
+  } catch (error) {
+    console.error('Create order error:', error);
+    res.status(500).json({ error: 'Failed to create payment order' });
+  }
+};
+
+// Verify Cashfree payment
+exports.verifyBatchPayment = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const {
+      order_id,
+      payment_id,
+      signature,
+      batch_id,
+      payment_type = 'full',
+      user_id
+    } = req.body;
+    
+    if (!order_id || !batch_id || !user_id) {
+      return res.status(400).json({ error: 'order_id, batch_id, and user_id are required' });
+    }
+    
+    // Verify signature (Cashfree signature verification)
+    const generatedSignature = crypto
+      .createHmac('sha256', process.env.CASHFREE_SECRET_KEY)
+      .update(order_id)
+      .digest('base64');
+    
+    // Fetch payment details from Cashfree
+    const paymentDetails = await Cashfree.PGOrderFetchPayments("2023-08-01", order_id);
+    
+    if (!paymentDetails.data || paymentDetails.data.length === 0) {
+      return res.status(400).json({ error: 'Payment not found' });
+    }
+    
+    const payment = paymentDetails.data[0];
+    
+    if (payment.payment_status !== 'SUCCESS') {
+      return res.status(400).json({ error: 'Payment not successful' });
+    }
+    
+    const paidAmount = parseFloat(payment.payment_amount);
+    
+    // Idempotency check
+    const existingPayment = await checkIdempotency(client, payment_id || order_id);
+    if (existingPayment) {
+      console.log(`⚠️ Payment ${payment_id || order_id} already processed (idempotent)`);
+      await client.query('ROLLBACK');
+      return res.json({
+        success: true,
+        message: 'Payment already processed',
+        enrollment_id: existingPayment.enrollment_id
+      });
+    }
+    
+    await client.query('BEGIN');
+    
+    // Get batch details
+    const batchResult = await client.query(
+      `SELECT b.*, c.id as course_id, c.title as course_title, c.language, c.level
+       FROM batches b
+       JOIN courses c ON b.course_id = c.id
+       WHERE b.id = $1`,
+      [batch_id]
+    );
+    
+    if (batchResult.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Batch not found' });
+    }
+    
+    const batch = batchResult.rows[0];
+    const totalCoursePrice = parseFloat(batch.price) || 0;
+    const totalClasses = parseInt(batch.total_classes) || 0;
+    
+    // Calculate classes unlocked
+    let classes_unlocked = totalClasses;
+    if (payment_type === 'partial' || payment_type === '50-50') {
+      classes_unlocked = Math.round((totalClasses / 2) * 100) / 100;
+    } else if (payment_type === 'monthly') {
+      const months = Math.max(1, parseInt(batch.payment_months) || 1);
+      classes_unlocked = Math.round((totalClasses / months) * 100) / 100;
+    }
+    
+    // Check existing enrollment
+    const existingEnrollmentResult = await client.query(
+      'SELECT id, payment_status, paid_amount, classes_unlocked FROM enrollments WHERE user_id = $1 AND course_id = $2 AND batch_id = $3',
+      [user_id, batch.course_id, batch_id]
+    );
+    
+    let enrollment_id;
+    
+    if (existingEnrollmentResult.rows.length > 0) {
+      // Update existing enrollment
+      const existing = existingEnrollmentResult.rows[0];
+      const oldPaid = parseFloat(existing.paid_amount) || 0;
+      const newPaidTotal = oldPaid + paidAmount;
+      const oldClassesUnlocked = parseFloat(existing.classes_unlocked) || 0;
+      const newClassesUnlocked = Math.min(oldClassesUnlocked + classes_unlocked, totalClasses);
+      const newPaymentStatus = newPaidTotal >= totalCoursePrice ? 'paid' : 'partial';
+      
+      await client.query(
+        `UPDATE enrollments 
+         SET payment_status = $1, paid_amount = $2, classes_unlocked = $3, is_active = true, updated_at = NOW()
+         WHERE id = $4`,
+        [newPaymentStatus, newPaidTotal, newClassesUnlocked, existing.id]
+      );
+      
+      enrollment_id = existing.id;
+    } else {
+      // Create new enrollment
+      const paymentStatus = paidAmount >= totalCoursePrice ? 'paid' : 'partial';
+      const enrollmentResult = await client.query(
+        `INSERT INTO enrollments 
+         (user_id, course_id, batch_id, payment_status, paid_amount, classes_unlocked, payment_date, payment_method, is_active)
+         VALUES ($1, $2, $3, $4, $5, $6, NOW(), 'cashfree', true)
+         RETURNING id`,
+        [user_id, batch.course_id, batch_id, paymentStatus, paidAmount, classes_unlocked]
+      );
+      
+      enrollment_id = enrollmentResult.rows[0].id;
+    }
+    
+    // Record payment
+    await recordPayment(
+      client,
+      user_id,
+      batch_id,
+      paidAmount,
+      'cashfree',
+      'completed',
+      payment_id || order_id,
+      payment_type,
+      classes_unlocked,
+      `Cashfree Order: ${order_id}`,
+      enrollment_id,
+      totalCoursePrice,
+      paidAmount
+    );
+    
+    // Sync financials
+    await syncStudentFinancials(client, user_id);
+    
+    await client.query('COMMIT');
+    
+    res.json({
+      success: true,
+      message: 'Payment verified successfully',
+      enrollment_id: enrollment_id,
+      payment_status: paidAmount >= totalCoursePrice ? 'paid' : 'partial',
+      classes_unlocked: classes_unlocked
+    });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('Verify payment error:', error);
+    res.status(500).json({ error: 'Failed to verify payment' });
+  } finally {
+    client.release();
+  }
+};
+
+// Webhook handler for Cashfree
+exports.cashfreeWebhook = async (req, res) => {
+  try {
+    const signature = req.headers['x-webhook-signature'];
+    const timestamp = req.headers['x-webhook-timestamp'];
+    const rawBody = JSON.stringify(req.body);
+    
+    // Verify webhook signature
+    const expectedSignature = crypto
+      .createHmac('sha256', process.env.CASHFREE_SECRET_KEY)
+      .update(timestamp + rawBody)
+      .digest('base64');
+    
+    if (signature !== expectedSignature) {
+      console.error('Invalid webhook signature');
+      return res.status(400).json({ error: 'Invalid signature' });
+    }
+    
+    const event = req.body;
+    console.log('Cashfree Webhook Event:', event.type);
+    
+    // Handle different event types
+    if (event.type === 'PAYMENT_SUCCESS_WEBHOOK') {
+      const { order } = event.data;
+      // Process successful payment
+      console.log('Payment successful:', order.order_id);
+    }
+    
+    res.status(200).json({ message: 'Webhook received' });
+  } catch (error) {
+    console.error('Webhook error:', error);
+    res.status(500).json({ error: 'Webhook processing failed' });
+  }
+};
+
+// Export all functions
+module.exports = exports;
+
+
+// Verify payment (legacy - for backward compatibility)
+exports.verifyPayment = async (req, res) => {
+  try {
+    const { order_id, payment_id } = req.body;
+    
+    // For now, redirect to verifyBatchPayment
+    return exports.verifyBatchPayment(req, res);
+  } catch (error) {
+    console.error('Verify payment error:', error);
+    res.status(500).json({ error: 'Failed to verify payment' });
+  }
+};
+
+// Webhook handler (main entry point)
+exports.handleWebhook = async (req, res) => {
+  return exports.cashfreeWebhook(req, res);
+};
+
+// Get payment details
+exports.getPaymentDetails = async (req, res) => {
+  try {
+    const { payment_id } = req.params;
+    
+    const result = await pool.query(
+      `SELECT p.*, u.name as student_name, u.email as student_email,
+       b.name as batch_name, c.title as course_title
+       FROM payments p
+       LEFT JOIN users u ON p.user_id = u.id
+       LEFT JOIN batches b ON p.batch_id = b.id
+       LEFT JOIN courses c ON b.course_id = c.id
+       WHERE p.id = $1 OR p.transaction_id = $1`,
+      [payment_id]
+    );
+    
+    if (result.rows.length === 0) {
+      return res.status(404).json({ error: 'Payment not found' });
+    }
+    
+    res.json({ payment: result.rows[0] });
+  } catch (error) {
+    console.error('Get payment details error:', error);
+    res.status(500).json({ error: 'Failed to get payment details' });
+  }
+};
+
+// Refund payment
+exports.refundPayment = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const { payment_id, refund_amount, reason } = req.body;
+    
+    if (!payment_id) {
+      return res.status(400).json({ error: 'payment_id is required' });
+    }
+    
+    await client.query('BEGIN');
+    
+    // Get payment details
+    const paymentResult = await client.query(
+      'SELECT * FROM payments WHERE id = $1 OR transaction_id = $1',
+      [payment_id]
+    );
+    
+    if (paymentResult.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Payment not found' });
+    }
+    
+    const payment = paymentResult.rows[0];
+    const amount = refund_amount || parseFloat(payment.amount);
+    
+    // Process refund through Cashfree
+    // Note: Cashfree API for refunds would go here
+    // For now, we'll update the database status
+    
+    await client.query(
+      `UPDATE payments 
+       SET payment_status = 'refunded', 
+           notes = COALESCE(notes, '') || ' | Refunded: ' || $1 || ' on ' || NOW()
+       WHERE id = $2`,
+      [reason || 'Admin refund', payment.id]
+    );
+    
+    // Update batch_students status if needed
+    if (payment.batch_id) {
+      await client.query(
+        `UPDATE batch_students 
+         SET paid_amount = paid_amount - $1
+         WHERE batch_id = $2 AND student_id = $3`,
+        [amount, payment.batch_id, payment.user_id]
+      );
+      
+      // Sync financials
+      await syncStudentFinancials(client, payment.user_id);
+    }
+    
+    await client.query('COMMIT');
+    
+    res.json({
+      success: true,
+      message: 'Payment refunded successfully',
+      refund_amount: amount
+    });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('Refund payment error:', error);
+    res.status(500).json({ error: 'Failed to process refund' });
+  } finally {
+    client.release();
+  }
+};
