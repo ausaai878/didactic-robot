@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node --max-old-space-size=2048 src/server.js",
     "dev": "nodemon src/server.js",
+    "migrate": "node -e \"require('./src/migrations/runner').runMigrations().then(() => process.exit(0)).catch(e => { console.error(e); process.exit(1); })\"",
     "create-admin": "node create-admin.js",
     "db:setup": "node setup-local-db.js",
     "db:seed": "node seed-test-data.js",
