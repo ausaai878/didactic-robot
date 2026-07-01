@@ -35,6 +35,7 @@ razorpayapikeytestmode.csv
 *.zip
 *.sql
 !backend/src/config/*.sql
+!backend/src/migrations/*.sql
 
 # Old deployment files (use deploy-local/ and server-scripts/ instead)
 deploy.sh
