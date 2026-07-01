@@ -5,7 +5,10 @@ require('dotenv').config();
 const poolConfig = process.env.DATABASE_URL
   ? {
       connectionString: process.env.DATABASE_URL,
-      ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false,
+      // Railway requires SSL for Postgres connections
+      ssl: {
+        rejectUnauthorized: false
+      },
       max: 20,
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 10000,
@@ -22,6 +25,21 @@ const poolConfig = process.env.DATABASE_URL
     };
 
 const pool = new Pool(poolConfig);
+
+// Test connection immediately on startup
+pool.connect((err, client, release) => {
+  if (err) {
+    console.error('❌ CRITICAL: Failed to connect to PostgreSQL database');
+    console.error('   Error:', err.message);
+    if (!process.env.DATABASE_URL) {
+      console.error('   DATABASE_URL is not set!');
+      console.error('   Please configure DATABASE_URL in Railway environment variables');
+    }
+    process.exit(1);
+  }
+  console.log('✅ PostgreSQL connected successfully');
+  release();
+});
 
 pool.on('connect', (client) => {
   // Store and return all timestamps in UTC.

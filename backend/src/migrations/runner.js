@@ -79,8 +79,11 @@ async function validateCriticalConstraints() {
 }
 
 async function runMigrations() {
-  const client = await pool.connect();
+  let client;
   try {
+    console.log('🔄 Starting database migrations...');
+    client = await pool.connect();
+    
     // Ensure the migrations log table exists
     await client.query(`
       CREATE TABLE IF NOT EXISTS migrations_log (
@@ -95,6 +98,13 @@ async function runMigrations() {
     const files = fs.readdirSync(migrationsDir)
       .filter(f => f.endsWith('.sql') && !f.startsWith('._'))
       .sort();
+
+    if (files.length === 0) {
+      console.log('ℹ️  No migration files found');
+      return;
+    }
+
+    console.log(`📁 Found ${files.length} migration file(s)`);
 
     for (const file of files) {
       // Check if already applied
@@ -121,14 +131,21 @@ async function runMigrations() {
         console.log(`  ✅ Migration applied: ${file}`);
       } catch (err) {
         await client.query('ROLLBACK');
+        console.error(`  ❌ Migration ${file} failed:`, err.message);
+        console.error('     Stack:', err.stack);
         // Re-throw so the caller knows startup failed
         throw new Error(`Migration ${file} failed: ${err.message}`);
       }
     }
 
     console.log('✅ All migrations complete');
+  } catch (err) {
+    console.error('❌ Migration runner failed:', err.message);
+    throw err;
   } finally {
-    client.release();
+    if (client) {
+      client.release();
+    }
   }
 
   // After all migrations, validate that critical DB constraints exist.

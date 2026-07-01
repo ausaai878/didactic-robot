@@ -14,8 +14,10 @@ const pool = require('./config/database');
 // ============================================================
 // ENVIRONMENT VALIDATION
 // ============================================================
+console.log('🔍 Validating environment variables...');
+
 // Support Railway's DATABASE_URL or individual DB vars
-const requiredEnvVars = ['JWT_SECRET', 'FRONTEND_URL'];
+const requiredEnvVars = ['JWT_SECRET'];
 
 // Check if we have either DATABASE_URL or individual DB credentials
 const hasDatabaseUrl = !!process.env.DATABASE_URL;
@@ -26,17 +28,27 @@ const hasIndividualDbVars = process.env.DB_HOST && process.env.DB_PORT &&
 if (!hasDatabaseUrl && !hasIndividualDbVars) {
   console.error('❌ CRITICAL: Missing database configuration!');
   console.error('   Either set DATABASE_URL or all of: DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD');
+  console.error('');
+  console.error('   For Railway deployment:');
+  console.error('   1. Go to your backend service Variables tab');
+  console.error('   2. Click "+ New Variable" → "Variable Reference"');
+  console.error('   3. Select your Postgres service → DATABASE_URL');
+  console.error('');
   process.exit(1);
 }
+
+console.log(`✅ Database config: ${hasDatabaseUrl ? 'DATABASE_URL' : 'Individual credentials'}`);
 
 const missingEnvVars = requiredEnvVars.filter(varName => !process.env[varName]);
 
 if (missingEnvVars.length > 0) {
   console.error('❌ CRITICAL: Missing required environment variables:');
   missingEnvVars.forEach(varName => console.error(`   - ${varName}`));
-  console.error('\nPlease configure these in your .env file before starting the server.');
+  console.error('\nPlease configure these in your .env file or Railway dashboard before starting the server.');
   process.exit(1);
 }
+
+console.log('✅ Required environment variables present');
 
 // Set JWT_EXPIRE default if not provided
 if (!process.env.JWT_EXPIRE) {
@@ -44,9 +56,16 @@ if (!process.env.JWT_EXPIRE) {
   console.log('ℹ️  JWT_EXPIRE not set, using default: 24h');
 }
 
+// Set default FRONTEND_URL for CORS if not provided
+if (!process.env.FRONTEND_URL) {
+  process.env.FRONTEND_URL = 'http://localhost:5173';
+  console.warn('⚠️  WARNING: FRONTEND_URL not set, using default: http://localhost:5173');
+  console.warn('   This will cause CORS errors in production!');
+}
+
 // Warn about optional but recommended variables
 const recommendedEnvVars = [
-  'BACKEND_URL', 'CASHFREE_KEY_ID', 'CASHFREE_KEY_SECRET'
+  'BACKEND_URL', 'CASHFREE_APP_ID', 'CASHFREE_SECRET_KEY'
 ];
 
 const missingRecommended = recommendedEnvVars.filter(varName => !process.env[varName]);
@@ -384,84 +403,8 @@ process.on('uncaughtException', (err) => {
   }
 });
 
-// ── Run DB migrations BEFORE crons start ─────────────────────────────────────
-// Migrations are in backend/src/migrations/*.sql, applied in filename order.
-// Each migration runs at most once (tracked in migrations_log table).
-// This MUST complete before crons start so the UNIQUE constraint on
-// class_unit_consumption exists before consumeUnitsForClass() is ever called.
-runMigrations().then(async () => {
-  // Run recording cleanup immediately on startup — purges any recordings older than
-  // 48h that were missed while the server was down (e.g. May 4th recordings on May 7th).
-  console.log('🔄 Running initial recording cleanup on startup...');
-  try {
-    const { runRecordingCleanup } = require('./controllers/recordingController');
-    await runRecordingCleanup();
-    console.log('✅ Startup recording cleanup complete');
-  } catch (err) {
-    console.error('❌ Startup recording cleanup error:', err.message);
-  }
-
-  // Recover any interrupted recording sessions from crash/reboots
-  console.log('🔄 Running startup recording recovery...');
-  try {
-    const recordingService = require('./services/recordingService');
-    await recordingService.recoverInterruptedRecordings();
-    console.log('✅ Startup recording recovery complete');
-    
-    // Auto-process any recovered queued recordings immediately on startup (Disabled to strictly restrict processing to midnight cron or manual admin triggers)
-    // console.log('🔄 Processing recovered queued recordings on startup...');
-    // await recordingService.processAllQueuedRecordings();
-  } catch (err) {
-    console.error('❌ Startup recording recovery error:', err.message);
-  }
-
-
-  // Run class expiry immediately on startup — catches any classes that completed
-  // while the server was down/restarting. Don't wait 15 minutes for first cron tick.
-  console.log('🔄 Running initial class expiry check on startup...');
-  try {
-    await autoExpireClasses();
-
-    // Fallback: catch scheduled-but-never-started classes well past their end time
-    const result = await pool.query(
-      `UPDATE live_classes
-       SET status = 'completed',
-           ended_at = CASE WHEN ended_at IS NULL THEN NOW() ELSE ended_at END,
-           actual_duration_minutes = CASE
-             WHEN started_at IS NOT NULL AND ended_at IS NULL
-             THEN EXTRACT(EPOCH FROM (NOW() - started_at)) / 60
-             ELSE actual_duration_minutes
-           END
-       WHERE status = 'scheduled'
-         AND scheduled_at + (duration * interval '1 minute') < NOW() - interval '2 hours'
-       RETURNING id, batch_id`
-    );
-    if (result.rows.length > 0) {
-      console.log(`✅ Startup: marked ${result.rows.length} stale scheduled class(es) as completed`);
-      for (const cls of result.rows) {
-        if (cls.batch_id) {
-          try {
-            await consumeUnitsForClass(cls.id, cls.batch_id);
-          } catch (err) {
-            console.error(`❌ Startup unit consumption failed for class ${cls.id}:`, err.message);
-          }
-        }
-      }
-    } else {
-      console.log('✅ Startup class expiry check complete — no stale classes found');
-    }
-  } catch (err) {
-    console.error('❌ Startup class expiry error:', err.message);
-  }
-}).catch(err => {
-  console.error('❌ CRITICAL: Startup migration/validation failed:', err.message);
-  console.error('Server cannot start safely — exiting to prevent data corruption.');
-  process.exit(1);
-});
-
 // ── Cron jobs ─────────────────────────────────────────────────────────────────
-// NOTE: migrations run first (above), so indexes are guaranteed to exist
-// before any cron tick fires.
+// NOTE: migrations run during startup (see startServer() at end of file)
 cron.schedule('0 * * * *', async () => {
   try {
     console.log('🧹 Running demo account cleanup...');
@@ -878,37 +821,136 @@ cron.schedule('0 4 * * *', async () => {
   }
 });
 
-server.listen(PORT, async () => {
-  // Migrations already ran before crons started (see runMigrations above).
-  // Initialize mediasoup worker pool now that server is listening.
-  mediasoupSvc.init().then(() => {
-    console.log('✅ mediasoup worker pool initialized');
-  }).catch(err => {
-    console.error('❌ mediasoup init failed:', err.message);
-    // Non-fatal for other LMS features, but meeting will not work
-  });
+// Start server ONLY after migrations complete
+async function startServer() {
+  try {
+    console.log('');
+    console.log('═══════════════════════════════════════════════════');
+    console.log('🚀 Starting EduSuite OS Backend Server');
+    console.log('═══════════════════════════════════════════════════');
+    console.log('');
 
+    // Wait for migrations to complete
+    await runMigrations();
+    console.log('');
 
-  console.log(`
-╔═══════════════════════════════════════════════════════╗
-║                                                       ║
-║   🚀 Language LMS API Server                         ║
-║                                                       ║
-║   Server running on: http://localhost:${PORT}        ║
-║   Environment: ${process.env.NODE_ENV}                          ║
-║                                                       ║
-║   📚 API Endpoints:                                   ║
-║   - POST /api/auth/register                          ║
-║   - POST /api/auth/login                             ║
-║   - GET  /api/courses                                ║
-║   - GET  /api/assignments/my-assignments             ║
-║   - GET  /api/live-classes/my-classes                ║
-║                                                       ║
-║   ✅ Database: Connected                              ║
-║   ✅ Socket.IO: Ready                                 ║
-║                                                       ║
-╚═══════════════════════════════════════════════════════╝
-  `);
-});
+    // Run startup tasks
+    console.log('🔄 Running startup tasks...');
+    
+    // Recording cleanup
+    try {
+      const { runRecordingCleanup } = require('./controllers/recordingController');
+      await runRecordingCleanup();
+      console.log('✅ Startup recording cleanup complete');
+    } catch (err) {
+      console.warn('⚠️  Startup recording cleanup error:', err.message);
+    }
+
+    // Recording recovery
+    try {
+      const recordingService = require('./services/recordingService');
+      await recordingService.recoverInterruptedRecordings();
+      console.log('✅ Startup recording recovery complete');
+    } catch (err) {
+      console.warn('⚠️  Startup recording recovery error:', err.message);
+    }
+
+    // Class expiry check
+    try {
+      await autoExpireClasses();
+      
+      const result = await pool.query(
+        `UPDATE live_classes
+         SET status = 'completed',
+             ended_at = CASE WHEN ended_at IS NULL THEN NOW() ELSE ended_at END,
+             actual_duration_minutes = CASE
+               WHEN started_at IS NOT NULL AND ended_at IS NULL
+               THEN EXTRACT(EPOCH FROM (NOW() - started_at)) / 60
+               ELSE actual_duration_minutes
+             END
+         WHERE status = 'scheduled'
+           AND scheduled_at + (duration * interval '1 minute') < NOW() - interval '2 hours'
+         RETURNING id, batch_id`
+      );
+      
+      if (result.rows.length > 0) {
+        console.log(`✅ Marked ${result.rows.length} stale scheduled class(es) as completed`);
+        for (const cls of result.rows) {
+          if (cls.batch_id) {
+            try {
+              await consumeUnitsForClass(cls.id, cls.batch_id);
+            } catch (err) {
+              console.error(`❌ Unit consumption failed for class ${cls.id}:`, err.message);
+            }
+          }
+        }
+      } else {
+        console.log('✅ Class expiry check complete');
+      }
+    } catch (err) {
+      console.warn('⚠️  Startup class expiry error:', err.message);
+    }
+
+    console.log('');
+    console.log('🌐 Starting HTTP server...');
+
+    // Start the server
+    server.listen(PORT, async () => {
+      // Initialize mediasoup (non-fatal if it fails)
+      try {
+        await mediasoupSvc.init();
+        console.log('✅ Mediasoup worker pool initialized');
+      } catch (err) {
+        console.warn('⚠️  Mediasoup init failed:', err.message);
+        console.warn('   Video conferencing features will be disabled');
+      }
+
+      console.log('');
+      console.log('╔═══════════════════════════════════════════════════════╗');
+      console.log('║                                                       ║');
+      console.log('║   ✅ EduSuite OS Backend - ONLINE                     ║');
+      console.log('║                                                       ║');
+      console.log(`║   Server:      http://localhost:${PORT.toString().padEnd(21)}║`);
+      console.log(`║   Environment: ${(process.env.NODE_ENV || 'development').padEnd(35)}║`);
+      console.log('║                                                       ║');
+      console.log('║   📚 Ready to serve API requests                      ║');
+      console.log('║   🔌 Socket.IO ready for real-time connections        ║');
+      console.log('║   💾 Database connected and migrated                  ║');
+      console.log('║                                                       ║');
+      console.log('╚═══════════════════════════════════════════════════════╝');
+      console.log('');
+    });
+  } catch (err) {
+    console.error('');
+    console.error('╔═══════════════════════════════════════════════════════╗');
+    console.error('║                                                       ║');
+    console.error('║   ❌ CRITICAL ERROR - SERVER CANNOT START             ║');
+    console.error('║                                                       ║');
+    console.error('╚═══════════════════════════════════════════════════════╝');
+    console.error('');
+    console.error('Error:', err.message);
+    console.error('');
+    
+    if (err.message.includes('ENOTFOUND') || err.message.includes('getaddrinfo')) {
+      console.error('🔍 DATABASE CONNECTION FAILED');
+      console.error('');
+      console.error('Possible causes:');
+      console.error('  1. DATABASE_URL environment variable is not set');
+      console.error('  2. Database hostname cannot be resolved');
+      console.error('  3. Database service is not running');
+      console.error('');
+      console.error('For Railway deployment:');
+      console.error('  1. Go to your backend service in Railway dashboard');
+      console.error('  2. Click "Variables" tab');
+      console.error('  3. Add variable reference: ${{Postgres.DATABASE_URL}}');
+      console.error('');
+    }
+    
+    process.exit(1);
+  }
+}
+
+// Start the server
+startServer();
 
 module.exports = { app, io };
