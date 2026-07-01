@@ -1,0 +1,12 @@
+# Nixpacks configuration for monorepo
+# This file tells Railway this is a monorepo
+# Deploy each service with its root directory set to backend/ or frontend/
+
+[phases.setup]
+nixPkgs = ["nodejs_20"]
+
+[phases.install]
+cmds = ["echo 'This is a monorepo. Set root directory to backend or frontend'"]
+
+[phases.build]
+cmds = ["echo 'Set root directory to backend or frontend in Railway service settings'"]

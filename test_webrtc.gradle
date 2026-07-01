@@ -1,8 +1,0 @@
-apply plugin: 'java'
-repositories {
-    mavenCentral()
-    google()
-}
-dependencies {
-    implementation 'io.getstream:stream-webrtc-android:1.114.1'
-}

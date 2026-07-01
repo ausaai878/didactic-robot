@@ -1,11 +1,11 @@
 [phases.setup]
-nixPkgs = ["nodejs_20", "python3"]
+nixPkgs = ['nodejs_20']
 
 [phases.install]
-cmds = ["npm install --production=false"]
+cmds = ['npm ci --prefer-offline --no-audit']
 
 [phases.build]
-cmds = []
+cmds = ['echo "Build complete"']
 
 [start]
-cmd = "node --max-old-space-size=2048 src/server.js"
+cmd = 'node --max-old-space-size=2048 src/server.js'
