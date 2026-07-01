@@ -1,4 +1,3 @@
-const { Cashfree } = require('cashfree-pg');
 const crypto = require('crypto');
 const pool = require('../config/database');
 const { fromPaise, toPaise, splitInstallments } = require('../utils/money');
@@ -9,15 +8,39 @@ const {
   syncStudentFinancials 
 } = require('../services/financialSyncService');
 
-// Initialize Cashfree
-Cashfree.XClientId = process.env.CASHFREE_APP_ID;
-Cashfree.XClientSecret = process.env.CASHFREE_SECRET_KEY;
-Cashfree.XEnvironment = process.env.CASHFREE_ENVIRONMENT === 'PRODUCTION' 
-  ? Cashfree.Environment.PRODUCTION 
-  : Cashfree.Environment.SANDBOX;
+// Initialize Cashfree - handle missing package gracefully for Railway
+let Cashfree;
+let cashfreeAvailable = false;
+
+try {
+  const cashfreePkg = require('cashfree-pg');
+  Cashfree = cashfreePkg.Cashfree;
+  
+  if (Cashfree && Cashfree.Environment) {
+    Cashfree.XClientId = process.env.CASHFREE_APP_ID;
+    Cashfree.XClientSecret = process.env.CASHFREE_SECRET_KEY;
+    Cashfree.XEnvironment = process.env.CASHFREE_ENVIRONMENT === 'PRODUCTION' 
+      ? Cashfree.Environment.PRODUCTION 
+      : Cashfree.Environment.SANDBOX;
+    cashfreeAvailable = true;
+    console.log('✅ Cashfree payment gateway initialized');
+  } else {
+    console.warn('⚠️  Cashfree package loaded but Environment not available');
+  }
+} catch (error) {
+  console.warn('⚠️  Cashfree payment gateway not available:', error.message);
+  console.warn('   Payment features will be disabled');
+}
 
 // Create Cashfree order for batch enrollment
 exports.createBatchOrder = async (req, res) => {
+  if (!cashfreeAvailable) {
+    return res.status(503).json({ 
+      error: 'Payment gateway not available', 
+      message: 'Cashfree payment gateway is not configured' 
+    });
+  }
+  
   try {
     const { batch_id, payment_type = 'full', user_id } = req.body;
     
