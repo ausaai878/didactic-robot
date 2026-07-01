@@ -1,11 +1,11 @@
 [phases.setup]
-nixPkgs = ['nodejs_20']
+nixPkgs = ['nodejs_20', 'python3']
 
 [phases.install]
-cmds = ['npm ci --prefer-offline --no-audit']
+cmds = ['npm ci --prefer-offline --no-audit --no-optional']
 
 [phases.build]
-cmds = ['echo "Build complete"']
+cmds = ['echo "Build complete - mediasoup skipped for Railway compatibility"']
 
 [start]
 cmd = 'node --max-old-space-size=2048 src/server.js'
