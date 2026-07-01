@@ -66,3 +66,6 @@ backend/chat_data/
 deploy.tar.gz
 CASHFREE_TEST_CREDENTIALS.txt
 apk_builds/
+*.ts
+test.*
+test_*
