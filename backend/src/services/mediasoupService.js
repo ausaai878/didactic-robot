@@ -17,7 +17,40 @@
  *   sweepOrphanedRooms()
  */
 
-const mediasoup = require('mediasoup');
+// Handle missing mediasoup gracefully for Railway deployment
+let mediasoup;
+let mediasoupAvailable = false;
+
+try {
+  mediasoup = require('mediasoup');
+  mediasoupAvailable = true;
+  console.log('✅ MediaSoup module loaded successfully');
+} catch (error) {
+  console.warn('⚠️  MediaSoup not available - video conferencing disabled');
+  console.warn('   This is expected on Railway deployment');
+  // Export stub functions
+  module.exports = {
+    init: async () => { console.warn('MediaSoup not available'); },
+    createRoom: async () => { throw new Error('Video conferencing not available'); },
+    closeRoom: async () => {},
+    getRouterRtpCapabilities: async () => { throw new Error('Video conferencing not available'); },
+    createWebRtcTransport: async () => { throw new Error('Video conferencing not available'); },
+    connectTransport: async () => { throw new Error('Video conferencing not available'); },
+    produce: async () => { throw new Error('Video conferencing not available'); },
+    consume: async () => { throw new Error('Video conferencing not available'); },
+    pauseProducer: async () => {},
+    resumeProducer: async () => {},
+    closeProducer: async () => {},
+    pauseConsumer: async () => {},
+    resumeConsumer: async () => {},
+    setPreferredLayers: async () => {},
+    getActiveSpeakerObserver: async () => null,
+    createPlainTransportForRecorder: async () => { throw new Error('Recording not available'); },
+    sweepOrphanedRooms: async () => {},
+  };
+  return;
+}
+
 const config = require('../config/mediasoup.config');
 const state = require('./meetingState');
 const pool = require('../config/database');
