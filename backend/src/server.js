@@ -14,10 +14,20 @@ const pool = require('./config/database');
 // ============================================================
 // ENVIRONMENT VALIDATION
 // ============================================================
-const requiredEnvVars = [
-  'DB_HOST', 'DB_PORT', 'DB_NAME', 'DB_USER', 'DB_PASSWORD',
-  'JWT_SECRET', 'JWT_EXPIRE', 'FRONTEND_URL'
-];
+// Support Railway's DATABASE_URL or individual DB vars
+const requiredEnvVars = ['JWT_SECRET', 'FRONTEND_URL'];
+
+// Check if we have either DATABASE_URL or individual DB credentials
+const hasDatabaseUrl = !!process.env.DATABASE_URL;
+const hasIndividualDbVars = process.env.DB_HOST && process.env.DB_PORT && 
+                            process.env.DB_NAME && process.env.DB_USER && 
+                            process.env.DB_PASSWORD;
+
+if (!hasDatabaseUrl && !hasIndividualDbVars) {
+  console.error('❌ CRITICAL: Missing database configuration!');
+  console.error('   Either set DATABASE_URL or all of: DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD');
+  process.exit(1);
+}
 
 const missingEnvVars = requiredEnvVars.filter(varName => !process.env[varName]);
 
@@ -26,6 +36,12 @@ if (missingEnvVars.length > 0) {
   missingEnvVars.forEach(varName => console.error(`   - ${varName}`));
   console.error('\nPlease configure these in your .env file before starting the server.');
   process.exit(1);
+}
+
+// Set JWT_EXPIRE default if not provided
+if (!process.env.JWT_EXPIRE) {
+  process.env.JWT_EXPIRE = '24h';
+  console.log('ℹ️  JWT_EXPIRE not set, using default: 24h');
 }
 
 // Warn about optional but recommended variables
