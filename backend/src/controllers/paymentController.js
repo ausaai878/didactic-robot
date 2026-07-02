@@ -419,12 +419,6 @@ exports.verifyBatchPayment = async (req, res) => {
       totalCoursePrice,
       paidAmount
     );
-      classes_unlocked,
-      `Cashfree Order: ${order_id}`,
-      enrollment_id,
-      totalCoursePrice,
-      paidAmount
-    );
     
     // Sync financials
     await syncStudentFinancials(client, user_id);
