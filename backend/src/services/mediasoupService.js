@@ -84,12 +84,13 @@ async function init() {
   // Validate required MEDIASOUP_ANNOUNCED_IP
   const announcedIp = process.env.MEDIASOUP_ANNOUNCED_IP;
   if (!announcedIp) {
-    console.error('❌ CRITICAL: MEDIASOUP_ANNOUNCED_IP is not set.');
-    console.error('   This is REQUIRED behind Docker NAT to advertise the public VPS IP for ICE.');
-    console.error('   Set MEDIASOUP_ANNOUNCED_IP=<your-public-ip> in .env or docker-compose.');
-    process.exit(1);
+    console.warn('⚠️  WARNING: MEDIASOUP_ANNOUNCED_IP is not set.');
+    console.warn('   Video conferencing will NOT work behind Docker NAT without it.');
+    console.warn('   Set MEDIASOUP_ANNOUNCED_IP=<your-public-vps-ip> in .env');
+    // Don't exit — allow server to start, meetings will fail gracefully
+  } else {
+    console.log(`✅ mediasoup announced IP: ${announcedIp}`);
   }
-  console.log(`✅ mediasoup announced IP: ${announcedIp}`);
 
   const { count, rtcMinPort, rtcMaxPort, logLevel, logTags } = config.worker;
   console.log(`🚀 Starting ${count} mediasoup worker(s) (ports ${rtcMinPort}–${rtcMaxPort})...`);
