@@ -201,10 +201,10 @@ export default function ScreenShareOverlay({ consumers, localScreenTrack, localV
       });
     }
 
-    // Filter strip tiles so students in English classes only see themselves and teachers
-    const isEnglish = store.classInfo?.language?.toLowerCase() === 'english';
+    // Filter strip tiles so students in presentation mode only see themselves and teachers
+    const isPresentationMode = store.classInfo?.isPresentationMode === true;
     const isStudent = user?.role === 'student';
-    if (isEnglish && isStudent) {
+    if (isPresentationMode && isStudent) {
       return tiles.filter(
         (t) => t.isLocal || ['teacher', 'admin', 'sub_admin'].includes(t.role)
       );

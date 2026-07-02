@@ -226,13 +226,13 @@ async function recordPayment(params, client) {
   } = params;
   
   const shouldRelease = !client;
-  const db = client || await pool.connect();
+  const dbClient = client || await pool.connect();
   
   try {
-    if (!client) await db.query('BEGIN');
+    if (!client) await dbClient.query('BEGIN');
     
     // Get batch details
-    const batchRes = await db.query(
+    const batchRes = await dbClient.query(
       'SELECT price, total_classes FROM batches WHERE id = $1',
       [batch_id]
     );
@@ -259,7 +259,7 @@ async function recordPayment(params, client) {
     }
     
     // Insert payment record
-    const paymentRes = await db.query(
+    const paymentRes = await dbClient.query(
       `INSERT INTO payments (
         user_id, batch_id, course_id, enrollment_id,
         amount, payment_method, payment_status, transaction_id,
@@ -286,10 +286,10 @@ async function recordPayment(params, client) {
     );
     
     // Sync batch_students with recomputed totals
-    const batchStudent = await syncStudentFinancials(db, batch_id, user_id);
+    const batchStudent = await syncStudentFinancials(dbClient, batch_id, user_id);
     
     // Update payment record with cumulative totals (for audit trail)
-    await db.query(
+    await dbClient.query(
       `UPDATE payments SET
          paid_amount = $1,
          due_amount  = $2
@@ -297,17 +297,17 @@ async function recordPayment(params, client) {
       [batchStudent.paid_amount, batchStudent.due_amount, paymentRes.rows[0].id]
     );
     
-    if (!client) await db.query('COMMIT');
+    if (!client) await dbClient.query('COMMIT');
     
     return {
       payment: paymentRes.rows[0],
       batch_student: batchStudent,
     };
   } catch (error) {
-    if (!client) await db.query('ROLLBACK');
+    if (!client) await dbClient.query('ROLLBACK');
     throw error;
   } finally {
-    if (shouldRelease) db.release();
+    if (shouldRelease) dbClient.release();
   }
 }
 

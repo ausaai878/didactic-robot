@@ -120,10 +120,10 @@ export default function TileGrid({ localVideoTrack, meeting, activeSpeakerView =
       });
     }
 
-    // Filter tiles so student users in English classes only see themselves and hosts/teachers
-    const isEnglish = store.classInfo?.language?.toLowerCase() === 'english';
+    // Filter tiles so student users in presentation mode only see themselves and hosts/teachers
+    const isPresentationMode = store.classInfo?.isPresentationMode === true;
     const isStudent = user?.role === 'student';
-    if (isEnglish && isStudent) {
+    if (isPresentationMode && isStudent) {
       return tiles.filter(t => 
         t.isLocal || 
         ['teacher', 'admin', 'sub_admin'].includes(t.role)

@@ -13,7 +13,7 @@ export default function BatchChatOverlay({ batchId }) {
   const classInfo = useMeetingStore((state) => state.classInfo);
   const { user } = useAuthStore();
 
-  const isEnglishClass = classInfo?.language?.toLowerCase() === 'english';
+  const isPresentationMode = classInfo?.isPresentationMode === true;
 
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState('');
@@ -41,8 +41,8 @@ export default function BatchChatOverlay({ batchId }) {
   useEffect(() => {
     if (!batchId) return;
 
-    if (isEnglishClass) {
-      // English Class Mode: Use existing /meeting socket namespace
+    if (isPresentationMode) {
+      // Presentation Mode: Use existing /meeting socket namespace
       const socket = getMeetingSocket();
       if (!socket) {
         console.warn('[BATCH-CHAT-OVERLAY] Meeting socket not connected.');
@@ -183,12 +183,12 @@ export default function BatchChatOverlay({ batchId }) {
         socketRef.current = null;
       };
     }
-  }, [batchId, user?.id, incrementUnread, isEnglishClass]);
+  }, [batchId, user?.id, incrementUnread, isPresentationMode]);
 
   const handleRefreshHistory = useCallback(() => {
     if (!socketRef.current) return;
     
-    if (isEnglishClass) {
+    if (isPresentationMode) {
       setLoading(true);
       socketRef.current.emit('getMeetingChatHistory', {}, (res) => {
         setLoading(false);
@@ -203,10 +203,10 @@ export default function BatchChatOverlay({ batchId }) {
         socketRef.current.emit('get-batch-history', { batchId: String(batchId), limit: 150 });
       }
     }
-  }, [batchId, isEnglishClass]);
+  }, [batchId, isPresentationMode]);
 
   const handleTyping = () => {
-    if (isEnglishClass) return; // Typing indicators not used for English live class room chat
+    if (isPresentationMode) return; // Typing indicators not used for English live class room chat
     if (!isTyping && user?.id) {
       setIsTyping(true);
       socketRef.current?.emit('batch-typing', {
@@ -242,7 +242,7 @@ export default function BatchChatOverlay({ batchId }) {
     setMessages(prev => [...prev, optimisticMsg]);
     setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 50);
 
-    if (isEnglishClass) {
+    if (isPresentationMode) {
       if (socketRef.current) {
         socketRef.current.emit('sendMeetingChatMessage', { message: text }, (res) => {
           if (res && res.error) {
@@ -280,7 +280,7 @@ export default function BatchChatOverlay({ batchId }) {
   };
 
   const handleFileUpload = async (e) => {
-    if (isEnglishClass) return; // File uploads not supported in English live class chat
+    if (isPresentationMode) return; // File uploads not supported in English live class chat
     const file = e.target.files[0];
     if (!file) return;
 
@@ -328,7 +328,7 @@ export default function BatchChatOverlay({ batchId }) {
   };
 
   const handleDeleteMessage = async (messageId) => {
-    if (isEnglishClass) return; // Delete option is hidden, return early
+    if (isPresentationMode) return; // Delete option is hidden, return early
     if (!confirm('Delete this message?')) return;
     try {
       await api.delete(`/batch-chat/${batchId}/messages/${messageId}`);
@@ -475,7 +475,7 @@ export default function BatchChatOverlay({ batchId }) {
                 )}
               </div>
 
-              {isOwn && !msg._pending && !isEnglishClass && (
+              {isOwn && !msg._pending && !isPresentationMode && (
                 <button
                   onClick={() => handleDeleteMessage(msg.id)}
                   style={{ fontSize: '9px', color: '#f87171', background: 'none', border: 'none', cursor: 'pointer', alignSelf: 'flex-end', padding: '2px 0', marginTop: '2px' }}
@@ -521,7 +521,7 @@ export default function BatchChatOverlay({ batchId }) {
           style={{ display: 'none' }}
           accept="image/*,video/*,.pdf,.doc,.docx,.txt"
         />
-        {!isEnglishClass && (
+        {!isPresentationMode && (
           <button
             type="button"
             className="meet-chat-attach"

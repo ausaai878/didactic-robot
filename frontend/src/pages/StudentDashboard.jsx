@@ -150,7 +150,8 @@ function NotificationPanel() {
     const interval = setInterval(fetchNotifications, 60000);
 
     // Socket for real-time notifications
-    const socket = io(import.meta.env.VITE_BACKEND_URL || 'https://web.edusuiteos.com', {
+    const backendUrl = (import.meta.env.VITE_API_URL || 'http://localhost:3000/api').replace('/api', '');
+    const socket = io(backendUrl, {
       auth: { token: localStorage.getItem('token') }
     });
 

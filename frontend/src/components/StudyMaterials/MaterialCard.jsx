@@ -16,7 +16,7 @@ const MaterialCard = ({ material, onDelete }) => {
     if (material.external_url) {
       window.open(material.external_url, '_blank');
     } else if (material.file_url) {
-      const base = (import.meta.env.VITE_API_URL || 'https://web.edusuiteos.com/api').replace(/\/api\/?$/, '');
+      const base = (import.meta.env.VITE_API_URL || 'http://localhost:3000/api').replace(/\/api\/?$/, '');
       window.open(`${base}${material.file_url}`, '_blank');
     }
   };

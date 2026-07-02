@@ -229,7 +229,8 @@ function mountMeetingNamespace(io) {
           );
         }
         if (room) {
-          room.language = cls.is_english_class ? 'english' : (cls.language || 'normal');
+          room.language = cls.language || 'normal';
+          room.isPresentationMode = cls.is_english_class === true;
         }
 
         // Remove stale peer for same user (reconnect case)
@@ -351,7 +352,8 @@ function mountMeetingNamespace(io) {
           recordingId: currentRecordingState.recordingId,
           startedAt: currentRecordingState.startedAt,
           classStartedAt: cls.started_at,
-          classLanguage: cls.is_english_class ? 'english' : (cls.language || 'normal'),
+          classLanguage: cls.language || 'normal',
+          is_english_class: cls.is_english_class || false,
         });
 
         // Flag to prevent duplicate auto-recording
@@ -391,9 +393,9 @@ function mountMeetingNamespace(io) {
 
         room.messages.push(msg);
 
-        const isEnglish = room.language?.toLowerCase() === 'english';
+        const isPresentationMode = room.isPresentationMode === true;
 
-        if (isEnglish) {
+        if (isPresentationMode) {
           const isSenderStudent = user.role === 'student';
           if (isSenderStudent) {
             // Send to sender's own socket
@@ -428,9 +430,9 @@ function mountMeetingNamespace(io) {
 
         room.messages = room.messages || [];
 
-        const isEnglish = room.language?.toLowerCase() === 'english';
+        const isPresentationMode = room.isPresentationMode === true;
 
-        if (isEnglish) {
+        if (isPresentationMode) {
           const isStudent = user.role === 'student';
           if (isStudent) {
             const filtered = room.messages.filter(m =>

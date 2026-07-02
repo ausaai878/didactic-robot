@@ -39,20 +39,20 @@ function BatchPaymentModal({ batch, onClose, onSuccess }) {
     : monthlyPrice;
 
   // 3% platform fee info
-  const platformFeeNote = '3% platform fee is included — no extra charges.';
 
-  const loadCashfree = () =>
+  // Load Razorpay checkout SDK
+  const loadRazorpay = () =>
     new Promise((resolve) => {
-      if (window.Cashfree) return resolve(true);
-      const existing = document.getElementById('cashfree-script');
+      if (window.Razorpay) return resolve(true);
+      const existing = document.getElementById('razorpay-script');
       if (existing) {
         existing.onload = () => resolve(true);
         existing.onerror = () => resolve(false);
         return;
       }
       const s = document.createElement('script');
-      s.id = 'cashfree-script';
-      s.src = 'https://sdk.cashfree.com/js/v3/cashfree.js';
+      s.id = 'razorpay-script';
+      s.src = 'https://checkout.razorpay.com/v1/checkout.js';
       s.onload = () => resolve(true);
       s.onerror = () => resolve(false);
       document.body.appendChild(s);
@@ -65,62 +65,81 @@ function BatchPaymentModal({ batch, onClose, onSuccess }) {
     }
     setLoading(true);
     try {
-      const loaded = await loadCashfree();
-      if (!loaded) { toast.error('Payment gateway failed to load. Check your connection.'); setLoading(false); return; }
-
+      // Step 1: Create Razorpay order on backend
       const { data: order } = await api.post('/payments/create-batch-order', {
         batch_id: batch.id,
         payment_type: paymentType,
         user_id: user.id,
       });
 
-      if (!order.order_id || !order.payment_session_id) {
+      if (!order.order_id || !order.key_id) {
         toast.error('Failed to create payment order. Try again.');
         setLoading(false);
         return;
       }
 
-      // Cashfree SDK v3 - initialize without payment_session_id
-      const cashfree = window.Cashfree({
-        mode: process.env.VITE_CASHFREE_ENVIRONMENT === 'PRODUCTION' ? 'production' : 'sandbox'
-      });
-      
-      const paymentOptions = {
-        paymentSessionId: order.payment_session_id,
-        redirectTarget: "_modal",
+      // Step 2: Load Razorpay SDK
+      const loaded = await loadRazorpay();
+      if (!loaded) {
+        toast.error('Payment gateway failed to load. Check your internet connection.');
+        setLoading(false);
+        return;
+      }
+
+      // Step 3: Open Razorpay checkout modal
+      const options = {
+        key: order.key_id,
+        amount: order.amount_paise,
+        currency: order.currency || 'INR',
+        name: 'EduSuite OS',
+        description: `${order.batch_name} — ${paymentType} payment`,
+        order_id: order.order_id,
+        prefill: {
+          name: order.user_name || '',
+          email: order.user_email || '',
+          contact: order.user_phone || ''
+        },
+        theme: { color: '#6366f1' },
+        handler: async function (response) {
+          // Step 4: Verify payment on backend
+          try {
+            await api.post('/payments/verify-batch', {
+              razorpay_order_id: response.razorpay_order_id,
+              razorpay_payment_id: response.razorpay_payment_id,
+              razorpay_signature: response.razorpay_signature,
+              batch_id: batch.id,
+              payment_type: paymentType,
+              user_id: user.id,
+            });
+            setTxId(response.razorpay_payment_id);
+            setDone(true);
+            toast.success('Payment completed successfully!');
+            onSuccess();
+          } catch (err) {
+            toast.error(err.response?.data?.error || 'Payment verification failed. Contact support.');
+          } finally {
+            setLoading(false);
+          }
+        },
+        modal: {
+          ondismiss: function () {
+            toast.error('Payment cancelled.');
+            setLoading(false);
+          }
+        }
       };
 
-      cashfree.checkout(paymentOptions).then((result) => {
-        if (result.error) {
-          toast.error(result.error.message || 'Payment failed. Please try again.');
-          setLoading(false);
-          return;
-        }
-
-        // SDK v3 with modal: On success, verify payment with backend
-        // The result doesn't contain paymentDetails, so we verify using order_id
-        api.post('/payments/verify-batch', {
-          order_id: order.order_id,
-          batch_id: batch.id,
-          payment_type: paymentType,
-          user_id: user.id,
-        }).then((response) => {
-          setTxId(order.order_id);
-          setDone(true);
-          onSuccess();
-        }).catch((err) => {
-          const errorMsg = err.response?.data?.error || 'Payment verification failed. Contact support.';
-          toast.error(errorMsg);
-        }).finally(() => {
-          setLoading(false);
-        });
-      }).catch((error) => {
-        console.error('Cashfree checkout error:', error);
-        toast.error('Payment failed. Please try again.');
+      const rzp = new window.Razorpay(options);
+      rzp.on('payment.failed', function (response) {
+        toast.error(response.error.description || 'Payment failed. Please try again.');
         setLoading(false);
       });
+      rzp.open();
+
     } catch (err) {
-      toast.error(err.response?.data?.error || 'Failed to initiate payment. Try again.');
+      const errorMsg = err.response?.data?.error || err.response?.data?.details || 'Failed to initiate payment. Try again.';
+      console.error('Payment error:', err.response?.data || err.message);
+      toast.error(errorMsg);
       setLoading(false);
     }
   };

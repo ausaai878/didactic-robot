@@ -173,7 +173,14 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
   useEffect(() => {
     store.setModerator(isModerator);
     store.setClassId(classId);
-    if (classInfo) store.setClassInfo(classInfo);
+    if (classInfo) {
+      // Derive isPresentationMode from is_english_class (set by teacher when scheduling)
+      // so controls are hidden for students before the socket joinRoom response arrives.
+      store.setClassInfo({
+        ...classInfo,
+        isPresentationMode: classInfo.is_english_class === true || classInfo.isPresentationMode === true,
+      });
+    }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isModerator, classId, classInfo]);
 
@@ -437,9 +444,9 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
 
   // ── Start camera ───────────────────────────────────────────────────────────
   const startCamera = useCallback(async () => {
-    const isEnglish = store.classInfo?.language?.toLowerCase() === 'english';
-    if (isEnglish && !isModerator) {
-      console.warn('[CAMERA] Denied camera access in English class mode.');
+    const isPresentationMode = store.classInfo?.isPresentationMode === true;
+    if (isPresentationMode && !isModerator) {
+      console.warn('[CAMERA] Denied camera access in presentation mode.');
       return;
     }
     if (cameraStartingRef.current) {
@@ -490,9 +497,9 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
 
   // ── Start mic ──────────────────────────────────────────────────────────────
   const startMic = useCallback(async () => {
-    const isEnglish = store.classInfo?.language?.toLowerCase() === 'english';
-    if (isEnglish && !isModerator) {
-      console.warn('[MIC] Denied microphone access in English class mode.');
+    const isPresentationMode = store.classInfo?.isPresentationMode === true;
+    if (isPresentationMode && !isModerator) {
+      console.warn('[MIC] Denied microphone access in presentation mode.');
       return;
     }
     if (micStartingRef.current) {
@@ -775,9 +782,9 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
 
   // ── Start screen share ─────────────────────────────────────────────────────
   const startScreenShare = useCallback(async () => {
-    const isEnglish = store.classInfo?.language?.toLowerCase() === 'english';
-    if (isEnglish && !isModerator) {
-      console.warn('[SCREEN] Denied screen sharing in English class mode.');
+    const isPresentationMode = store.classInfo?.isPresentationMode === true;
+    if (isPresentationMode && !isModerator) {
+      console.warn('[SCREEN] Denied screen sharing in presentation mode.');
       return;
     }
     if (!navigator.mediaDevices?.getDisplayMedia) {
@@ -1328,7 +1335,7 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
         if (joinResult.error) throw new Error(joinResult.error);
         if (!active) return;
 
-        const { rtpCapabilities, peers, existingProducers, isRecording, recordingId, startedAt, classStartedAt, classLanguage } = joinResult;
+        const { rtpCapabilities, peers, existingProducers, isRecording, recordingId, startedAt, classStartedAt, classLanguage, is_english_class } = joinResult;
 
         // 3. Load device
         const device = new Device();
@@ -1346,7 +1353,9 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
           ...store.classInfo,
           started_at: classStartedAt || store.classInfo?.started_at,
           startedAt: classStartedAt || store.classInfo?.startedAt,
-          language: classLanguage || store.classInfo?.language || 'English',
+          language: classLanguage || store.classInfo?.language || 'normal',
+          is_english_class: is_english_class || false,
+          isPresentationMode: is_english_class === true,
         });
 
         // 5. Produce local tracks if teacher/moderator
