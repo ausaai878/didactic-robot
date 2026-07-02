@@ -16,16 +16,29 @@ try {
   const cashfreePkg = require('cashfree-pg');
   Cashfree = cashfreePkg.Cashfree;
   
-  if (Cashfree && Cashfree.Environment) {
+  // Check if we have the required config
+  if (process.env.CASHFREE_APP_ID && process.env.CASHFREE_SECRET_KEY && process.env.CASHFREE_ENVIRONMENT) {
+    // Cashfree SDK v6 configuration
     Cashfree.XClientId = process.env.CASHFREE_APP_ID;
     Cashfree.XClientSecret = process.env.CASHFREE_SECRET_KEY;
-    Cashfree.XEnvironment = process.env.CASHFREE_ENVIRONMENT === 'PRODUCTION' 
-      ? Cashfree.Environment.PRODUCTION 
-      : Cashfree.Environment.SANDBOX;
+    
+    // Set environment - Cashfree SDK accepts string values
+    if (Cashfree.Environment) {
+      Cashfree.XEnvironment = process.env.CASHFREE_ENVIRONMENT === 'PRODUCTION' 
+        ? Cashfree.Environment.PRODUCTION 
+        : Cashfree.Environment.SANDBOX;
+    } else {
+      // Fallback for different SDK versions - use string directly
+      Cashfree.XEnvironment = process.env.CASHFREE_ENVIRONMENT === 'PRODUCTION' 
+        ? 'PRODUCTION' 
+        : 'SANDBOX';
+    }
+    
     cashfreeAvailable = true;
-    console.log('✅ Cashfree payment gateway initialized');
+    console.log(`✅ Cashfree payment gateway initialized (${process.env.CASHFREE_ENVIRONMENT} mode)`);
   } else {
-    console.warn('⚠️  Cashfree package loaded but Environment not available');
+    console.warn('⚠️  Cashfree credentials not configured');
+    console.warn('   Required: CASHFREE_APP_ID, CASHFREE_SECRET_KEY, CASHFREE_ENVIRONMENT');
   }
 } catch (error) {
   console.warn('⚠️  Cashfree payment gateway not available:', error.message);
