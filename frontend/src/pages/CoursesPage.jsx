@@ -52,7 +52,7 @@ function BatchPaymentModal({ batch, onClose, onSuccess }) {
       }
       const s = document.createElement('script');
       s.id = 'cashfree-script';
-      s.src = 'https://checkout.cashfree.com/v1/checkout.js';
+      s.src = 'https://sdk.cashfree.com/js/v3/cashfree.js';
       s.onload = () => resolve(true);
       s.onerror = () => resolve(false);
       document.body.appendChild(s);
