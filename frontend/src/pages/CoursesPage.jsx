@@ -74,50 +74,49 @@ function BatchPaymentModal({ batch, onClose, onSuccess }) {
         user_id: user.id,
       });
 
-      if (!order.order_id || !order.key_id) {
+      if (!order.order_id || !order.payment_session_id) {
         toast.error('Failed to create payment order. Try again.');
         setLoading(false);
         return;
       }
 
-      const options = {
-        key: order.key_id,
-        amount: order.amount,
-        currency: order.currency,
-        order_id: order.order_id,
-        name: 'EduSuite OS Language LMS',
-        description: `${batch.language} ${batch.level} — ${batch.name}`,
-        prefill: { name: user.name, email: user.email, contact: user.phone || '' },
-        theme: { color: '#4caf50' },
-        handler: async (response) => {
-          try {
-            await api.post('/payments/verify-batch', {
-              cashfree_order_id: response.cashfree_order_id,
-              cashfree_payment_id: response.cashfree_payment_id,
-              cashfree_signature: response.cashfree_signature,
-              batch_id: batch.id,
-              payment_type: paymentType,
-              user_id: user.id,
-            });
-            setTxId(response.cashfree_payment_id);
-            setDone(true);
-            onSuccess();
-          } catch (err) {
-            toast.error(err.response?.data?.error || 'Payment verification failed. Contact support.');
-          }
-        },
-        modal: {
-          ondismiss: () => setLoading(false),
-          escape: true,
-        },
+      // Cashfree SDK v3
+      const cashfree = new window.Cashfree(order.payment_session_id);
+      
+      const paymentOptions = {
+        paymentSessionId: order.payment_session_id,
+        redirectTarget: "_modal",
       };
 
-      const rzp = new window.Cashfree(options);
-      rzp.on('payment.failed', (resp) => {
-        toast.error(resp.error?.description || 'Payment failed. Please try again.');
+      cashfree.redirect(paymentOptions).then((result) => {
+        if (result.error) {
+          toast.error(result.error.message || 'Payment failed. Please try again.');
+          setLoading(false);
+          return;
+        }
+
+        if (result.paymentDetails) {
+          // Verify payment
+          api.post('/payments/verify-batch', {
+            order_id: order.order_id,
+            payment_id: result.paymentDetails.paymentId,
+            batch_id: batch.id,
+            payment_type: paymentType,
+            user_id: user.id,
+          }).then(() => {
+            setTxId(result.paymentDetails.paymentId);
+            setDone(true);
+            onSuccess();
+          }).catch((err) => {
+            toast.error(err.response?.data?.error || 'Payment verification failed. Contact support.');
+          }).finally(() => {
+            setLoading(false);
+          });
+        }
+      }).catch((error) => {
+        toast.error('Payment failed. Please try again.');
         setLoading(false);
       });
-      rzp.open();
     } catch (err) {
       toast.error(err.response?.data?.error || 'Failed to initiate payment. Try again.');
       setLoading(false);
