@@ -97,25 +97,25 @@ function BatchPaymentModal({ batch, onClose, onSuccess }) {
           return;
         }
 
-        if (result.paymentDetails) {
-          // Verify payment
-          api.post('/payments/verify-batch', {
-            order_id: order.order_id,
-            payment_id: result.paymentDetails.paymentId,
-            batch_id: batch.id,
-            payment_type: paymentType,
-            user_id: user.id,
-          }).then(() => {
-            setTxId(result.paymentDetails.paymentId);
-            setDone(true);
-            onSuccess();
-          }).catch((err) => {
-            toast.error(err.response?.data?.error || 'Payment verification failed. Contact support.');
-          }).finally(() => {
-            setLoading(false);
-          });
-        }
+        // SDK v3 with modal: On success, verify payment with backend
+        // The result doesn't contain paymentDetails, so we verify using order_id
+        api.post('/payments/verify-batch', {
+          order_id: order.order_id,
+          batch_id: batch.id,
+          payment_type: paymentType,
+          user_id: user.id,
+        }).then((response) => {
+          setTxId(order.order_id);
+          setDone(true);
+          onSuccess();
+        }).catch((err) => {
+          const errorMsg = err.response?.data?.error || 'Payment verification failed. Contact support.';
+          toast.error(errorMsg);
+        }).finally(() => {
+          setLoading(false);
+        });
       }).catch((error) => {
+        console.error('Cashfree checkout error:', error);
         toast.error('Payment failed. Please try again.');
         setLoading(false);
       });

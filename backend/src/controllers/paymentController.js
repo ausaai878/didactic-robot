@@ -292,32 +292,42 @@ exports.verifyBatchPayment = async (req, res) => {
       return res.status(400).json({ error: 'order_id, batch_id, and user_id are required' });
     }
     
-    // Verify signature (Cashfree signature verification)
-    const generatedSignature = crypto
-      .createHmac('sha256', process.env.CASHFREE_SECRET_KEY)
-      .update(order_id)
-      .digest('base64');
-    
     // Fetch payment details from Cashfree
-    const paymentDetails = await fetchCashfreePayments(order_id);
-    
-    if (!paymentDetails.data || paymentDetails.data.length === 0) {
-      return res.status(400).json({ error: 'Payment not found' });
+    let paymentDetails;
+    try {
+      paymentDetails = await fetchCashfreePayments(order_id);
+    } catch (error) {
+      console.error('Cashfree API error:', error.response?.data || error.message);
+      return res.status(400).json({ 
+        error: 'Payment verification failed. Please try again or contact support.',
+        details: error.response?.data?.message || 'Unable to fetch payment details from gateway'
+      });
     }
     
-    const payment = paymentDetails.data[0];
+    if (!paymentDetails || !paymentDetails.length) {
+      return res.status(400).json({ 
+        error: 'Payment not found',
+        details: 'No payment records found for this order. Payment may still be processing.'
+      });
+    }
+    
+    const payment = paymentDetails[0];
     
     if (payment.payment_status !== 'SUCCESS') {
-      return res.status(400).json({ error: 'Payment not successful' });
+      return res.status(400).json({ 
+        error: 'Payment not successful',
+        status: payment.payment_status,
+        details: payment.payment_message || 'Payment was not completed successfully'
+      });
     }
     
     const paidAmount = parseFloat(payment.payment_amount);
+    const transactionId = payment.cf_payment_id || payment_id || order_id;
     
     // Idempotency check
-    const existingPayment = await checkIdempotency(client, payment_id || order_id);
+    const existingPayment = await checkIdempotency(client, transactionId);
     if (existingPayment) {
-      console.log(`⚠️ Payment ${payment_id || order_id} already processed (idempotent)`);
-      await client.query('ROLLBACK');
+      console.log(`⚠️ Payment ${transactionId} already processed (idempotent)`);
       return res.json({
         success: true,
         message: 'Payment already processed',
@@ -401,8 +411,14 @@ exports.verifyBatchPayment = async (req, res) => {
       paidAmount,
       'cashfree',
       'completed',
-      payment_id || order_id,
+      transactionId,
       payment_type,
+      classes_unlocked,
+      `Cashfree Order: ${order_id}`,
+      enrollment_id,
+      totalCoursePrice,
+      paidAmount
+    );
       classes_unlocked,
       `Cashfree Order: ${order_id}`,
       enrollment_id,
