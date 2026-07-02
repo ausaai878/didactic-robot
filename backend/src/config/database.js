@@ -1,40 +1,38 @@
 const { Pool } = require('pg');
 require('dotenv').config();
 
-// Support Railway's DATABASE_URL or individual DB credentials
-const poolConfig = process.env.DATABASE_URL
-  ? {
-      connectionString: process.env.DATABASE_URL,
-      // Railway requires SSL for Postgres connections
-      ssl: {
-        rejectUnauthorized: false
-      },
-      max: 20,
-      idleTimeoutMillis: 30000,
-      connectionTimeoutMillis: 10000,
-    }
-  : {
-      host: process.env.DB_HOST,
-      port: process.env.DB_PORT,
-      database: process.env.DB_NAME,
-      user: process.env.DB_USER,
-      password: process.env.DB_PASSWORD,
-      max: 20,
-      idleTimeoutMillis: 30000,
-      connectionTimeoutMillis: 10000,
-    };
+// Support DATABASE_URL (Railway/cloud) or individual DB credentials (local/Azure)
+let poolConfig;
+
+if (process.env.DATABASE_URL) {
+  poolConfig = {
+    connectionString: process.env.DATABASE_URL,
+    // Only use SSL if explicitly required (Railway needs it, local Azure postgres does not)
+    ...(process.env.DB_SSL === 'true' ? { ssl: { rejectUnauthorized: false } } : {}),
+    max: 20,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 10000,
+  };
+} else {
+  poolConfig = {
+    host: process.env.DB_HOST || 'localhost',
+    port: parseInt(process.env.DB_PORT) || 5432,
+    database: process.env.DB_NAME || 'edusuite',
+    user: process.env.DB_USER || 'edusuite',
+    password: process.env.DB_PASSWORD,
+    max: 20,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 10000,
+  };
+}
 
 const pool = new Pool(poolConfig);
 
 pool.on('connect', (client) => {
-  // Store and return all timestamps in UTC.
-  // Conversion to IST happens only at the display layer (frontend).
   client.query("SET timezone = 'UTC'");
 });
 
 pool.on('error', (err) => {
-  // Log the error but DO NOT crash the process — a single idle client error
-  // should never take down the entire backend.
   console.error('❌ Unexpected database pool error (non-fatal):', err.message);
 });
 

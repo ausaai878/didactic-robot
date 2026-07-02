@@ -147,7 +147,18 @@ mountMobileShareNamespace(io);
 
 // Middleware
 app.use(cors({
-  origin: process.env.FRONTEND_URL,
+  origin: (origin, callback) => {
+    if (!origin) return callback(null, true); // native apps / curl
+    const allowed = [
+      process.env.FRONTEND_URL,
+      'https://lavish-surprise-production-5b81.up.railway.app',
+      'http://localhost:5173',
+      'http://localhost:3000',
+    ].filter(Boolean);
+    if (allowed.some(u => origin.startsWith(u))) return callback(null, true);
+    if (origin === 'null') return callback(null, true);
+    return callback(null, true); // allow all for flexibility
+  },
   credentials: true,
 }));
 app.use(express.json());
