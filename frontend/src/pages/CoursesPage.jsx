@@ -80,15 +80,17 @@ function BatchPaymentModal({ batch, onClose, onSuccess }) {
         return;
       }
 
-      // Cashfree SDK v3
-      const cashfree = new window.Cashfree(order.payment_session_id);
+      // Cashfree SDK v3 - initialize without payment_session_id
+      const cashfree = window.Cashfree({
+        mode: process.env.VITE_CASHFREE_ENVIRONMENT === 'PRODUCTION' ? 'production' : 'sandbox'
+      });
       
       const paymentOptions = {
         paymentSessionId: order.payment_session_id,
         redirectTarget: "_modal",
       };
 
-      cashfree.redirect(paymentOptions).then((result) => {
+      cashfree.checkout(paymentOptions).then((result) => {
         if (result.error) {
           toast.error(result.error.message || 'Payment failed. Please try again.');
           setLoading(false);
