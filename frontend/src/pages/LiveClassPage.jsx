@@ -131,7 +131,37 @@ export default function LiveClassPage() {
   const joinClass = async (classData) => {
     try {
       const response = await api.post(`/live-classes/${classData.id}/join`, {});
-      const { mediasoup_room_id, is_moderator, class: cls } = response.data;
+      const { 
+        mediasoup_room_id, 
+        external_meeting_link, 
+        use_external_meeting, 
+        meeting_platform,
+        is_moderator, 
+        class: cls,
+        message
+      } = response.data;
+      
+      if (use_external_meeting && external_meeting_link) {
+        // Show external meeting modal
+        toast.success(message || 'Redirecting to external meeting...', { duration: 4000 });
+        
+        // Open external meeting in new tab
+        window.open(external_meeting_link, '_blank', 'noopener,noreferrer');
+        
+        // Set class info for UI display but don't enter full meeting mode
+        setClassInfo({ 
+          ...classData, 
+          external_meeting_link, 
+          use_external_meeting: true, 
+          meeting_platform: meeting_platform || 'External Meeting',
+          is_moderator 
+        });
+        setIsInClass(true);
+        
+        return;
+      }
+      
+      // Regular MediaSoup meeting
       setClassInfo({ ...classData, mediasoup_room_id, is_moderator });
       setIsInClass(true);
     } catch (error) {
@@ -184,6 +214,60 @@ export default function LiveClassPage() {
 
   
   if (isInClass && classInfo) {
+    // External meeting fallback (MediaSoup unavailable on Railway)
+    if (classInfo.use_external_meeting) {
+      return (
+        <DashboardLayout>
+          <div className="max-w-2xl mx-auto px-4 py-12 text-center">
+            <div className="bg-white rounded-2xl shadow-xl p-8 border border-gray-100">
+              <div className="text-5xl mb-4">🎥</div>
+              <h2 className="text-2xl font-black mb-2">{classInfo.title || classInfo.batch_name || 'Live Class'}</h2>
+              <p className="text-on-surface-variant mb-6">Your class is hosted on an external video platform</p>
+
+              <div className="bg-blue-50 border border-blue-200 rounded-xl p-4 mb-6">
+                <p className="text-sm font-bold text-blue-800 mb-1">📹 {classInfo.meeting_platform || 'External Meeting'}</p>
+                {classInfo.external_meeting_link ? (
+                  <a
+                    href={classInfo.external_meeting_link}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-blue-600 underline break-all text-sm"
+                  >
+                    {classInfo.external_meeting_link}
+                  </a>
+                ) : (
+                  <p className="text-sm text-blue-600">Waiting for teacher to start the meeting...</p>
+                )}
+              </div>
+
+              <div className="flex flex-col gap-3">
+                {classInfo.external_meeting_link && (
+                  <a
+                    href={classInfo.external_meeting_link}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="w-full py-3 px-6 bg-green-600 hover:bg-green-700 text-white font-bold rounded-xl text-center transition-colors"
+                  >
+                    🚀 Open Meeting Room
+                  </a>
+                )}
+                <button
+                  onClick={leaveClass}
+                  className="w-full py-3 px-6 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold rounded-xl transition-colors"
+                >
+                  ← Back to Classes
+                </button>
+              </div>
+
+              <p className="text-xs text-gray-400 mt-4">
+                The meeting link will open in a new tab. Return here after the class ends.
+              </p>
+            </div>
+          </div>
+        </DashboardLayout>
+      );
+    }
+
     return (
       <MeetingRoom
         classId={classInfo.id}
