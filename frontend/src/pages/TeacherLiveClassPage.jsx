@@ -63,8 +63,6 @@ export default function TeacherLiveClassPage() {
   const [editingClass, setEditingClass] = useState(null);
   const [now, setNow] = useState(new Date());
   const [drawerBatch, setDrawerBatch] = useState(null);
-  const [meetingLinkModal, setMeetingLinkModal] = useState(null); // { classId, current }
-  const [meetingLinkInput, setMeetingLinkInput] = useState('');
 
   // Returns IST time 30 minutes from now as a datetime-local string
   const getISTDefault = () => {
@@ -197,30 +195,7 @@ export default function TeacherLiveClassPage() {
     }
     try {
       const response = await api.post(`/live-classes/${classData.id}/join`, {});
-      const { 
-        mediasoup_room_id, 
-        external_meeting_link,
-        use_external_meeting,
-        meeting_platform,
-        is_moderator 
-      } = response.data;
-      
-      if (use_external_meeting) {
-        setClassInfo({ 
-          ...classData, 
-          external_meeting_link, 
-          use_external_meeting: true,
-          meeting_platform: meeting_platform || 'External Meeting',
-          is_moderator: true 
-        });
-        setIsInClass(true);
-        if (external_meeting_link) {
-          window.open(external_meeting_link, '_blank', 'noopener,noreferrer');
-          toast.success('Class started! Meeting opened in a new tab.');
-        }
-        return;
-      }
-      
+      const { mediasoup_room_id, is_moderator } = response.data;
       setClassInfo({ ...classData, mediasoup_room_id, is_moderator: true });
       setIsInClass(true);
     } catch (error) {
@@ -257,103 +232,7 @@ export default function TeacherLiveClassPage() {
     toast('You left the meeting.', { icon: 'ℹ️' });
   };
 
-  const saveMeetingLink = async () => {
-    if (!meetingLinkInput.trim()) { toast.error('Please enter a meeting link'); return; }
-    try {
-      new URL(meetingLinkInput.trim());
-    } catch {
-      toast.error('Invalid URL. Example: https://meet.google.com/abc-def-ghi');
-      return;
-    }
-    try {
-      await api.patch(`/live-classes/${meetingLinkModal.classId}/meeting-link`, {
-        meeting_link: meetingLinkInput.trim(),
-      });
-      toast.success('Meeting link saved!');
-      setLiveClasses(prev => prev.map(c =>
-        c.id === meetingLinkModal.classId
-          ? { ...c, external_meeting_link: meetingLinkInput.trim() }
-          : c
-      ));
-      setMeetingLinkModal(null);
-      setMeetingLinkInput('');
-    } catch (err) {
-      toast.error(err.response?.data?.error || 'Failed to save meeting link');
-    }
-  };
-
   if (isInClass && classInfo) {
-    // External meeting fallback (MediaSoup unavailable on Railway)
-    if (classInfo.use_external_meeting) {
-      return (
-        <DashboardLayout>
-          <div className="max-w-2xl mx-auto px-4 py-12 text-center">
-            <div className="bg-white rounded-2xl shadow-xl p-8 border border-gray-100">
-              <div className="text-5xl mb-4">🎥</div>
-              <h2 className="text-2xl font-black mb-2">{classInfo.title || classInfo.batch_name || 'Live Class'}</h2>
-              <p className="text-on-surface-variant mb-2">Class is live — students can join using the meeting link below</p>
-              <p className="text-sm text-green-600 font-bold mb-6">🟢 Class marked as LIVE</p>
-
-              <div className="bg-blue-50 border border-blue-200 rounded-xl p-4 mb-6">
-                <p className="text-sm font-bold text-blue-800 mb-2">📹 {classInfo.meeting_platform || 'External Meeting'}</p>
-                {classInfo.external_meeting_link ? (
-                  <>
-                    <a
-                      href={classInfo.external_meeting_link}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="text-blue-600 underline break-all text-sm block mb-2"
-                    >
-                      {classInfo.external_meeting_link}
-                    </a>
-                    <button
-                      onClick={() => {
-                        navigator.clipboard.writeText(classInfo.external_meeting_link);
-                        toast.success('Meeting link copied!');
-                      }}
-                      className="text-xs bg-blue-100 hover:bg-blue-200 text-blue-700 px-3 py-1 rounded-full font-bold"
-                    >
-                      📋 Copy Link
-                    </button>
-                  </>
-                ) : (
-                  <p className="text-sm text-orange-600 font-bold">⚠️ No meeting link set. Use the admin panel to add one.</p>
-                )}
-              </div>
-
-              <div className="flex flex-col gap-3">
-                {classInfo.external_meeting_link && (
-                  <a
-                    href={classInfo.external_meeting_link}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="w-full py-3 px-6 bg-green-600 hover:bg-green-700 text-white font-bold rounded-xl text-center transition-colors"
-                  >
-                    🚀 Open My Meeting Room
-                  </a>
-                )}
-                <button
-                  onClick={handleTeacherLeave}
-                  className="w-full py-3 px-6 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold rounded-xl transition-colors"
-                >
-                  ← Back to Classes
-                </button>
-              </div>
-
-              <div className="mt-6 p-4 bg-yellow-50 border border-yellow-200 rounded-xl text-left">
-                <p className="text-xs font-bold text-yellow-800 mb-1">💡 How it works on Railway deployment:</p>
-                <ol className="text-xs text-yellow-700 space-y-1 list-decimal list-inside">
-                  <li>Share the meeting link with your students</li>
-                  <li>Students will see this link when they click "Join Class"</li>
-                  <li>To use a custom link (Zoom/Meet), ask admin to update it in class settings</li>
-                </ol>
-              </div>
-            </div>
-          </div>
-        </DashboardLayout>
-      );
-    }
-
     return (
       <MeetingRoom
         classId={classInfo.id}
@@ -385,7 +264,6 @@ export default function TeacherLiveClassPage() {
     .sort((a, b) => new Date(b.scheduled_at) - new Date(a.scheduled_at));
   
   return (
-    <>
     <DashboardLayout>
       <div className="max-w-[1600px] mx-auto">
         <div className="flex justify-between items-center mb-8">
@@ -422,13 +300,6 @@ export default function TeacherLiveClassPage() {
                     <Button onClick={() => startClass(classItem)} className="flex-1 bg-red-600 hover:bg-red-700">
                       Join as Host
                     </Button>
-                    <button onClick={() => {
-                      setMeetingLinkModal({ classId: classItem.id, current: classItem.external_meeting_link });
-                      setMeetingLinkInput(classItem.external_meeting_link || '');
-                    }}
-                      className="px-3 py-2 text-xs bg-purple-600 text-white rounded-lg font-bold hover:bg-purple-700 flex items-center gap-1">
-                      🔗 Link
-                    </button>
                     <button onClick={() => navigate(`/dashboard/batches/${classItem.batch_id}/chat`)}
                       className="px-3 py-2 text-xs bg-blue-600 text-white rounded-lg font-bold hover:bg-blue-700 flex items-center gap-1 shadow-sm">
                       💬 Chat
@@ -487,15 +358,6 @@ export default function TeacherLiveClassPage() {
                         </div>
                       )}
                       <Button size="sm" variant="secondary" onClick={() => handleEditClass(classItem)}>Edit</Button>
-                      <button
-                        onClick={() => {
-                          setMeetingLinkModal({ classId: classItem.id, current: classItem.external_meeting_link });
-                          setMeetingLinkInput(classItem.external_meeting_link || '');
-                        }}
-                        title="Set meeting link"
-                        className="px-3 py-2 text-xs bg-purple-600 text-white rounded-lg font-bold hover:bg-purple-700 flex items-center gap-1">
-                        🔗
-                      </button>
                       <button onClick={() => navigate(`/dashboard/batches/${classItem.batch_id}/chat`)}
                         className="px-3 py-2 text-xs bg-blue-600 text-white rounded-lg font-bold hover:bg-blue-700 flex items-center gap-1 shadow-sm">
                         💬 Chat
@@ -836,42 +698,5 @@ export default function TeacherLiveClassPage() {
         )}
       </div>
     </DashboardLayout>
-
-    {/* Meeting Link Modal */}
-    {meetingLinkModal && (
-      <div className="fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-sm bg-black/50"
-        onClick={() => setMeetingLinkModal(null)}>
-        <div className="bg-white rounded-2xl shadow-2xl p-6 max-w-md w-full" onClick={e => e.stopPropagation()}>
-          <h3 className="text-lg font-black mb-1">🔗 Set Meeting Link</h3>
-          <p className="text-sm text-gray-500 mb-4">
-            Paste your Google Meet, Zoom, or other video call link. Students will see this link when they join.
-          </p>
-          <input
-            type="url"
-            value={meetingLinkInput}
-            onChange={e => setMeetingLinkInput(e.target.value)}
-            placeholder="https://meet.google.com/abc-def-ghi"
-            className="w-full px-3 py-2 rounded-lg border border-gray-300 text-sm mb-3 focus:outline-none focus:ring-2 focus:ring-purple-400"
-            autoFocus
-          />
-          <div className="text-xs text-gray-400 mb-4 space-y-1">
-            <p>Examples:</p>
-            <p>• Google Meet: <span className="font-mono">https://meet.google.com/xxx-yyyy-zzz</span></p>
-            <p>• Zoom: <span className="font-mono">https://zoom.us/j/1234567890</span></p>
-          </div>
-          <div className="flex gap-3">
-            <button onClick={saveMeetingLink}
-              className="flex-1 py-2 bg-purple-600 hover:bg-purple-700 text-white font-bold rounded-lg text-sm">
-              Save Link
-            </button>
-            <button onClick={() => setMeetingLinkModal(null)}
-              className="flex-1 py-2 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold rounded-lg text-sm">
-              Cancel
-            </button>
-          </div>
-        </div>
-      </div>
-    )}
-    </>
   );
 }

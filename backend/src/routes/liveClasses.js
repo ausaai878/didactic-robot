@@ -33,7 +33,4 @@ router.post('/', auth, authorize('teacher', 'admin', 'sub_admin'), liveClassCont
 router.put('/:id', auth, authorize('teacher', 'admin', 'sub_admin'), liveClassController.updateClass);
 router.delete('/:id', auth, authorize('teacher', 'admin', 'sub_admin'), liveClassController.deleteClass);
 
-// Meeting link route — teacher or admin can set/update external meeting link
-router.patch('/:id/meeting-link', auth, authorize('teacher', 'admin', 'sub_admin'), liveClassController.setMeetingLink);
-
 module.exports = router;

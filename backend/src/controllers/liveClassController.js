@@ -745,83 +745,40 @@ exports.joinClass = async (req, res) => {
     );
 
     const isModerator = isInstructor || isAdmin;
-    
-    // Check MediaSoup availability and fall back to external meeting if needed
-    let useExternalMeeting = false;
-    let meetingLink = null;
-    
-    try {
-      const mediasoupSvc = getMediasoupSvc();
-      
-      // Ensure mediasoup room exists (teacher creates it; students join after)
-      const roomId = `class-${id}`;
-      let mediasoupRoomId = liveClass.mediasoup_room_id || roomId;
+    const mediasoupSvc = getMediasoupSvc();
 
-      if (isModerator) {
-        // Teacher/admin: create or ensure room exists
-        await mediasoupSvc.createRoom(id, liveClass.batch_id);
-        mediasoupRoomId = roomId;
+    // Ensure mediasoup room exists (teacher creates it; students join after)
+    const roomId = `class-${id}`;
+    let mediasoupRoomId = liveClass.mediasoup_room_id || roomId;
 
-        // Update class status to live
-        if (liveClass.status === 'scheduled') {
-          await pool.query(
-            'UPDATE live_classes SET status = $1, started_at = NOW() WHERE id = $2',
-            ['live', id]
-          );
-        }
-      }
+    if (isModerator) {
+      // Teacher/admin: create or ensure room exists
+      await mediasoupSvc.createRoom(id, liveClass.batch_id);
+      mediasoupRoomId = roomId;
 
-      // Get router RTP capabilities (may fail if room not yet created by teacher)
-      let rtpCapabilities = null;
-      try {
-        rtpCapabilities = mediasoupSvc.getRouterRtpCapabilities(id);
-      } catch (_) {
-        // Room not yet created by teacher — client will retry via socket
-      }
-
-      res.json({
-        mediasoup_room_id: mediasoupRoomId,
-        rtpCapabilities,
-        is_moderator: isModerator,
-        class: liveClass,
-      });
-      
-    } catch (error) {
-      // MediaSoup not available, fall back to external meeting
-      console.warn('MediaSoup unavailable, using external meeting:', error.message);
-      useExternalMeeting = true;
-      
-      // Generate or retrieve external meeting link
-      meetingLink = liveClass.external_meeting_link;
-      
-      if (!meetingLink && isModerator) {
-        // Generate a meeting room link for this class
-        const roomCode = `edusuite-${id}-${Date.now().toString(36)}`;
-        meetingLink = `https://meet.google.com/${roomCode}`;
-        
-        // Save the meeting link and update class status
+      // Update class status to live
+      if (liveClass.status === 'scheduled') {
         await pool.query(
-          `UPDATE live_classes 
-           SET external_meeting_link = $1,
-               status = CASE WHEN status = 'scheduled' THEN 'live' ELSE status END,
-               started_at = CASE WHEN status = 'scheduled' THEN NOW() ELSE started_at END
-           WHERE id = $2`,
-          [meetingLink, id]
+          'UPDATE live_classes SET status = $1, started_at = NOW() WHERE id = $2',
+          ['live', id]
         );
       }
-      
-      res.json({
-        external_meeting_link: meetingLink,
-        use_external_meeting: true,
-        meeting_platform: 'Google Meet',
-        is_moderator: isModerator,
-        class: {
-          ...liveClass,
-          external_meeting_link: meetingLink
-        },
-        message: 'Video conferencing via external meeting (MediaSoup unavailable)'
-      });
     }
+
+    // Get router RTP capabilities (may fail if room not yet created by teacher)
+    let rtpCapabilities = null;
+    try {
+      rtpCapabilities = mediasoupSvc.getRouterRtpCapabilities(id);
+    } catch (_) {
+      // Room not yet created by teacher — client will retry via socket
+    }
+
+    res.json({
+      mediasoup_room_id: mediasoupRoomId,
+      rtpCapabilities,
+      is_moderator: isModerator,
+      class: liveClass,
+    });
   } catch (error) {
     console.error('Join class error:', error);
     res.status(500).json({ error: 'Server error' });
@@ -1143,47 +1100,6 @@ exports.deleteClass = async (req, res) => {
     res.json({ message: 'Class deleted successfully' });
   } catch (error) {
     console.error('Delete class error:', error);
-    res.status(500).json({ error: 'Server error' });
-  }
-};
-
-// Set/update external meeting link for a class (admin/teacher)
-exports.setMeetingLink = async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { meeting_link, meeting_platform } = req.body;
-
-    if (!meeting_link) {
-      return res.status(400).json({ error: 'meeting_link is required' });
-    }
-
-    // Validate URL format
-    try {
-      new URL(meeting_link);
-    } catch {
-      return res.status(400).json({ error: 'Invalid URL format for meeting_link' });
-    }
-
-    const result = await pool.query(
-      `UPDATE live_classes 
-       SET external_meeting_link = $1
-       WHERE id = $2
-       RETURNING id, title, external_meeting_link, status`,
-      [meeting_link, id]
-    );
-
-    if (result.rows.length === 0) {
-      return res.status(404).json({ error: 'Class not found' });
-    }
-
-    console.log(`✅ Meeting link set for class ${id}: ${meeting_link}`);
-    res.json({ 
-      success: true, 
-      class: result.rows[0],
-      meeting_platform: meeting_platform || 'External Meeting'
-    });
-  } catch (error) {
-    console.error('Set meeting link error:', error);
     res.status(500).json({ error: 'Server error' });
   }
 };
