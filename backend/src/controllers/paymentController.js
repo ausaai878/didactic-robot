@@ -8,27 +8,23 @@ const {
   syncStudentFinancials 
 } = require('../services/financialSyncService');
 
-// Initialize Cashfree - handle missing package gracefully for Railway
-let Cashfree;
-let PGOrders;
+// Initialize Cashfree - use direct axios calls for v6 SDK compatibility
+const axios = require('axios');
 let cashfreeAvailable = false;
+let cashfreeConfig = {};
 
 try {
-  const cashfreePkg = require('cashfree-pg');
-  const { Cashfree: CashfreeSDK, PGOrders: PGOrdersModule } = cashfreePkg;
-  
   // Check if we have the required config
   if (process.env.CASHFREE_APP_ID && process.env.CASHFREE_SECRET_KEY && process.env.CASHFREE_ENVIRONMENT) {
-    // Cashfree SDK v6 initialization - set credentials directly
-    CashfreeSDK.XClientId = process.env.CASHFREE_APP_ID;
-    CashfreeSDK.XClientSecret = process.env.CASHFREE_SECRET_KEY;
-    // XEnvironment accepts string values directly
-    CashfreeSDK.XEnvironment = process.env.CASHFREE_ENVIRONMENT === 'PRODUCTION' 
-      ? 'PRODUCTION' 
-      : 'SANDBOX';
+    cashfreeConfig = {
+      appId: process.env.CASHFREE_APP_ID,
+      secretKey: process.env.CASHFREE_SECRET_KEY,
+      baseURL: process.env.CASHFREE_ENVIRONMENT === 'PRODUCTION' 
+        ? 'https://api.cashfree.com/pg' 
+        : 'https://sandbox.cashfree.com/pg',
+      environment: process.env.CASHFREE_ENVIRONMENT
+    };
     
-    Cashfree = CashfreeSDK;
-    PGOrders = PGOrdersModule;
     cashfreeAvailable = true;
     console.log(`✅ Cashfree payment gateway initialized (${process.env.CASHFREE_ENVIRONMENT} mode)`);
   } else {
@@ -38,6 +34,38 @@ try {
 } catch (error) {
   console.warn('⚠️  Cashfree payment gateway not available:', error.message);
   console.warn('   Payment features will be disabled');
+}
+
+// Helper function to create Cashfree order using REST API
+async function createCashfreeOrder(orderData) {
+  const response = await axios.post(
+    `${cashfreeConfig.baseURL}/orders`,
+    orderData,
+    {
+      headers: {
+        'x-api-version': '2023-08-01',
+        'x-client-id': cashfreeConfig.appId,
+        'x-client-secret': cashfreeConfig.secretKey,
+        'Content-Type': 'application/json'
+      }
+    }
+  );
+  return response.data;
+}
+
+// Helper function to fetch payment details
+async function fetchCashfreePayments(orderId) {
+  const response = await axios.get(
+    `${cashfreeConfig.baseURL}/orders/${orderId}/payments`,
+    {
+      headers: {
+        'x-api-version': '2023-08-01',
+        'x-client-id': cashfreeConfig.appId,
+        'x-client-secret': cashfreeConfig.secretKey
+      }
+    }
+  );
+  return response.data;
 }
 
 // Create Cashfree order for batch enrollment
@@ -134,12 +162,12 @@ exports.createBatchOrder = async (req, res) => {
     };
     
     // Cashfree SDK v6 API call
-    const response = await PGOrders.create("2023-08-01", request);
+    const response = await createCashfreeOrder(request);
     
     res.json({
-      order_id: response.data.order_id,
-      payment_session_id: response.data.payment_session_id,
-      order_token: response.data.order_token,
+      order_id: response.order_id,
+      payment_session_id: response.payment_session_id,
+      order_token: response.order_token,
       amount: orderAmount,
       currency: 'INR',
       app_id: process.env.CASHFREE_APP_ID,
@@ -173,11 +201,11 @@ exports.createEnrollmentOrder = async (req, res) => {
       }
     };
     
-    const response = await PGOrders.create("2023-08-01", request);
+    const response = await createCashfreeOrder(request);
     
     res.json({
-      order_id: response.data.order_id,
-      payment_session_id: response.data.payment_session_id,
+      order_id: response.order_id,
+      payment_session_id: response.payment_session_id,
       amount: amount,
       currency: currency,
       app_id: process.env.CASHFREE_APP_ID,
@@ -232,11 +260,11 @@ exports.createOrder = async (req, res) => {
       }
     };
     
-    const response = await PGOrders.create("2023-08-01", request);
+    const response = await createCashfreeOrder(request);
     
     res.json({
-      order_id: response.data.order_id,
-      payment_session_id: response.data.payment_session_id,
+      order_id: response.order_id,
+      payment_session_id: response.payment_session_id,
       amount: amount,
       currency: 'INR',
       app_id: process.env.CASHFREE_APP_ID,
@@ -271,7 +299,7 @@ exports.verifyBatchPayment = async (req, res) => {
       .digest('base64');
     
     // Fetch payment details from Cashfree
-    const paymentDetails = await PGOrders.fetchPayments("2023-08-01", order_id);
+    const paymentDetails = await fetchCashfreePayments(order_id);
     
     if (!paymentDetails.data || paymentDetails.data.length === 0) {
       return res.status(400).json({ error: 'Payment not found' });
