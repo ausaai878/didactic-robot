@@ -14,25 +14,18 @@ let cashfreeAvailable = false;
 
 try {
   const cashfreePkg = require('cashfree-pg');
-  Cashfree = cashfreePkg.Cashfree;
+  const { Cashfree: CashfreeSDK } = cashfreePkg;
   
   // Check if we have the required config
   if (process.env.CASHFREE_APP_ID && process.env.CASHFREE_SECRET_KEY && process.env.CASHFREE_ENVIRONMENT) {
     // Cashfree SDK v6 configuration
-    Cashfree.XClientId = process.env.CASHFREE_APP_ID;
-    Cashfree.XClientSecret = process.env.CASHFREE_SECRET_KEY;
+    const isProduction = process.env.CASHFREE_ENVIRONMENT === 'PRODUCTION';
     
-    // Set environment - Cashfree SDK accepts string values
-    if (Cashfree.Environment) {
-      Cashfree.XEnvironment = process.env.CASHFREE_ENVIRONMENT === 'PRODUCTION' 
-        ? Cashfree.Environment.PRODUCTION 
-        : Cashfree.Environment.SANDBOX;
-    } else {
-      // Fallback for different SDK versions - use string directly
-      Cashfree.XEnvironment = process.env.CASHFREE_ENVIRONMENT === 'PRODUCTION' 
-        ? 'PRODUCTION' 
-        : 'SANDBOX';
-    }
+    Cashfree = new CashfreeSDK({
+      XClientId: process.env.CASHFREE_APP_ID,
+      XClientSecret: process.env.CASHFREE_SECRET_KEY,
+      XEnvironment: isProduction ? 'PRODUCTION' : 'SANDBOX'
+    });
     
     cashfreeAvailable = true;
     console.log(`✅ Cashfree payment gateway initialized (${process.env.CASHFREE_ENVIRONMENT} mode)`);
@@ -138,12 +131,13 @@ exports.createBatchOrder = async (req, res) => {
       }
     };
     
-    const response = await Cashfree.PGCreateOrder("2023-08-01", request);
+    // Cashfree SDK v6 API call
+    const response = await Cashfree.PGOrders.create(request);
     
     res.json({
-      order_id: response.data.order_id,
-      payment_session_id: response.data.payment_session_id,
-      order_token: response.data.order_token,
+      order_id: response.order_id,
+      payment_session_id: response.payment_session_id,
+      order_token: response.order_token,
       amount: orderAmount,
       currency: 'INR',
       app_id: process.env.CASHFREE_APP_ID,
@@ -177,11 +171,11 @@ exports.createEnrollmentOrder = async (req, res) => {
       }
     };
     
-    const response = await Cashfree.PGCreateOrder("2023-08-01", request);
+    const response = await Cashfree.PGOrders.create(request);
     
     res.json({
-      order_id: response.data.order_id,
-      payment_session_id: response.data.payment_session_id,
+      order_id: response.order_id,
+      payment_session_id: response.payment_session_id,
       amount: amount,
       currency: currency,
       app_id: process.env.CASHFREE_APP_ID,
@@ -236,11 +230,11 @@ exports.createOrder = async (req, res) => {
       }
     };
     
-    const response = await Cashfree.PGCreateOrder("2023-08-01", request);
+    const response = await Cashfree.PGOrders.create(request);
     
     res.json({
-      order_id: response.data.order_id,
-      payment_session_id: response.data.payment_session_id,
+      order_id: response.order_id,
+      payment_session_id: response.payment_session_id,
       amount: amount,
       currency: 'INR',
       app_id: process.env.CASHFREE_APP_ID,
@@ -275,13 +269,13 @@ exports.verifyBatchPayment = async (req, res) => {
       .digest('base64');
     
     // Fetch payment details from Cashfree
-    const paymentDetails = await Cashfree.PGOrderFetchPayments("2023-08-01", order_id);
+    const paymentDetails = await Cashfree.PGOrders.fetchPayments(order_id);
     
-    if (!paymentDetails.data || paymentDetails.data.length === 0) {
+    if (!paymentDetails || paymentDetails.length === 0) {
       return res.status(400).json({ error: 'Payment not found' });
     }
     
-    const payment = paymentDetails.data[0];
+    const payment = paymentDetails[0];
     
     if (payment.payment_status !== 'SUCCESS') {
       return res.status(400).json({ error: 'Payment not successful' });
