@@ -17,12 +17,13 @@ try {
   
   // Check if we have the required config
   if (process.env.CASHFREE_APP_ID && process.env.CASHFREE_SECRET_KEY && process.env.CASHFREE_ENVIRONMENT) {
-    // Cashfree SDK v6 initialization
+    // Cashfree SDK v6 initialization - set credentials directly
     CashfreeSDK.XClientId = process.env.CASHFREE_APP_ID;
     CashfreeSDK.XClientSecret = process.env.CASHFREE_SECRET_KEY;
+    // XEnvironment accepts string values directly
     CashfreeSDK.XEnvironment = process.env.CASHFREE_ENVIRONMENT === 'PRODUCTION' 
-      ? CashfreeSDK.Environment.PRODUCTION 
-      : CashfreeSDK.Environment.SANDBOX;
+      ? 'PRODUCTION' 
+      : 'SANDBOX';
     
     Cashfree = CashfreeSDK;
     cashfreeAvailable = true;
