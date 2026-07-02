@@ -10,10 +10,12 @@ const {
 
 // Initialize Cashfree - handle missing package gracefully for Railway
 let Cashfree;
+let PGOrders;
 let cashfreeAvailable = false;
 
 try {
-  const { Cashfree: CashfreeSDK } = require('cashfree-pg');
+  const cashfreePkg = require('cashfree-pg');
+  const { Cashfree: CashfreeSDK, PGOrders: PGOrdersModule } = cashfreePkg;
   
   // Check if we have the required config
   if (process.env.CASHFREE_APP_ID && process.env.CASHFREE_SECRET_KEY && process.env.CASHFREE_ENVIRONMENT) {
@@ -26,6 +28,7 @@ try {
       : 'SANDBOX';
     
     Cashfree = CashfreeSDK;
+    PGOrders = PGOrdersModule;
     cashfreeAvailable = true;
     console.log(`✅ Cashfree payment gateway initialized (${process.env.CASHFREE_ENVIRONMENT} mode)`);
   } else {
@@ -131,7 +134,7 @@ exports.createBatchOrder = async (req, res) => {
     };
     
     // Cashfree SDK v6 API call
-    const response = await Cashfree.PGCreateOrder("2023-08-01", request);
+    const response = await PGOrders.create("2023-08-01", request);
     
     res.json({
       order_id: response.data.order_id,
@@ -170,7 +173,7 @@ exports.createEnrollmentOrder = async (req, res) => {
       }
     };
     
-    const response = await Cashfree.PGCreateOrder("2023-08-01", request);
+    const response = await PGOrders.create("2023-08-01", request);
     
     res.json({
       order_id: response.data.order_id,
@@ -229,7 +232,7 @@ exports.createOrder = async (req, res) => {
       }
     };
     
-    const response = await Cashfree.PGCreateOrder("2023-08-01", request);
+    const response = await PGOrders.create("2023-08-01", request);
     
     res.json({
       order_id: response.data.order_id,
@@ -268,7 +271,7 @@ exports.verifyBatchPayment = async (req, res) => {
       .digest('base64');
     
     // Fetch payment details from Cashfree
-    const paymentDetails = await Cashfree.PGOrderFetchPayments("2023-08-01", order_id);
+    const paymentDetails = await PGOrders.fetchPayments("2023-08-01", order_id);
     
     if (!paymentDetails.data || paymentDetails.data.length === 0) {
       return res.status(400).json({ error: 'Payment not found' });
