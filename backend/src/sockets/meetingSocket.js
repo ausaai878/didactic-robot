@@ -124,15 +124,7 @@ function mountMeetingNamespace(io) {
     const { user } = socket;
     console.log(`👤 [/meeting] connected: user ${user.id} (${user.role}) socket ${socket.id}`);
 
-    // Handle re-connections: close old socket for same user
-    const prevSocketId = userSocketMap.get(String(user.id));
-    if (prevSocketId && prevSocketId !== socket.id) {
-      const prevSocket = meetingNs.sockets.get(prevSocketId);
-      if (prevSocket) {
-        prevSocket.emit('session-invalidated', { message: 'Joined from another tab.' });
-        prevSocket.disconnect(true);
-      }
-    }
+    // Multi-tab socket tracking
     userSocketMap.set(String(user.id), socket.id);
     socketUserMap.set(socket.id, String(user.id));
 
@@ -252,9 +244,9 @@ function mountMeetingNamespace(io) {
           socket.to(`meeting-${classId}`).emit('peerJoined', {
             userId: user.id, name: user.name, role: user.role,
             mediaState: { 
-              mic: existingPeer.mic || false, 
-              cam: existingPeer.cam || false, 
-              screen: existingPeer.screen || false 
+              mic: existingPeer.mediaState?.mic || false, 
+              cam: existingPeer.mediaState?.cam || false, 
+              screen: existingPeer.mediaState?.screen || false 
             },
           });
           
@@ -418,15 +410,13 @@ function mountMeetingNamespace(io) {
       }
     });
 
-    // ── sendMeetingChatMessage & getMeetingChatHistory ────────────────────────
+    // ── sendMeetingChatMessage & getMeetingChatHistory (UNIFIED STORAGE) ─────
     socket.on('sendMeetingChatMessage', async ({ message }, ack) => {
       try {
         const classId = _getClassIdForSocket(socket.id);
         if (!classId) throw new Error('Not in a room');
         const room = state.getRoom(classId);
         if (!room) throw new Error('Room not found');
-
-        room.messages = room.messages || [];
 
         // Always resolve batchId accurately from room or DB
         let batchId = room.batchId || room.classInfo?.batch_id;
@@ -440,28 +430,38 @@ function mountMeetingNamespace(io) {
           } catch (_) {}
         }
 
+        if (!batchId) throw new Error('Batch ID not found for this class');
+
+        // Content filtering
+        const { checkMessage } = require('../utils/contentFilter');
+        const text = typeof message === 'string' ? message.trim() : (message?.message || '');
+        const contentCheck = checkMessage(text);
+        if (contentCheck.blocked) {
+          if (typeof ack === 'function') ack({ error: contentCheck.reason, blocked: true });
+          return;
+        }
+
+        // Access control check: Channel partners view-only in standard chat
+        const isViewOnly = user.role === 'channel_partner';
+        if (isViewOnly) {
+          if (typeof ack === 'function') ack({ error: 'Channel partners are view-only in standard chat' });
+          return;
+        }
+
         const msgData = {
-          batch_id: batchId ? parseInt(batchId) : null,
+          batch_id: parseInt(batchId),
           user_id: user.id,
           user_name: user.name,
+          user_email: user.email,
           user_role: user.role,
-          message: typeof message === 'string' ? message.trim() : (message?.message || ''),
+          message: text,
           created_at: new Date().toISOString(),
           is_deleted: false
         };
 
-        // Save to persistent SSD chatStorage
-        let savedMsg = msgData;
-        if (batchId) {
-          try {
-            const chatStorage = require('../utils/chatStorage');
-            savedMsg = chatStorage.addMessage(batchId, msgData);
-          } catch (e) {
-            console.warn('[MEETING-SOCKET] chatStorage save error:', e.message);
-          }
-        }
-
-        room.messages.push(savedMsg);
+        // ✅ UNIFIED STORAGE: Use chatStorage exclusively (no in-memory room.messages)
+        const chatStorage = require('../utils/chatStorage');
+        const savedMsg = chatStorage.addMessage(batchId, msgData, null); // null = standard chat
 
         const isEnglish = room.language?.toLowerCase() === 'english';
 
@@ -488,6 +488,7 @@ function mountMeetingNamespace(io) {
 
         if (typeof ack === 'function') ack({ ok: true, message: savedMsg });
       } catch (err) {
+        console.error('[MEETING-CHAT] Send error:', err);
         if (typeof ack === 'function') ack({ error: err.message });
       }
     });
@@ -510,41 +511,29 @@ function mountMeetingNamespace(io) {
           } catch (_) {}
         }
 
-        let persistentMessages = [];
-        if (batchId) {
-          try {
-            const chatStorage = require('../utils/chatStorage');
-            persistentMessages = chatStorage.getMessagesWithinRetention(String(batchId), null, 16);
-          } catch (e) {
-            console.warn('[MEETING-SOCKET] chatStorage history load fallback error:', e.message);
-          }
-        }
+        if (!batchId) throw new Error('Batch ID not found for this class');
 
-        const combined = [...persistentMessages, ...room.messages];
-        const uniqueMap = new Map();
-        for (const m of combined) {
-          if (m && m.id) uniqueMap.set(String(m.id), m);
-        }
-        const mergedMessages = Array.from(uniqueMap.values()).sort(
-          (a, b) => new Date(a.created_at) - new Date(b.created_at)
-        );
+        // ✅ UNIFIED STORAGE: Load from chatStorage only (no in-memory merge)
+        const chatStorage = require('../utils/chatStorage');
+        const messages = chatStorage.getMessagesWithinRetention(String(batchId), null, 16); // null = standard chat
 
         const isEnglish = room.language?.toLowerCase() === 'english';
 
         if (isEnglish) {
           const isStudent = user.role === 'student';
           if (isStudent) {
-            const filtered = mergedMessages.filter(m =>
+            const filtered = messages.filter(m =>
               String(m.user_id) === String(user.id) || isTeacherOrAdmin(m.user_role)
             );
             if (typeof ack === 'function') ack({ messages: filtered });
           } else {
-            if (typeof ack === 'function') ack({ messages: mergedMessages });
+            if (typeof ack === 'function') ack({ messages });
           }
         } else {
-          if (typeof ack === 'function') ack({ messages: mergedMessages });
+          if (typeof ack === 'function') ack({ messages });
         }
       } catch (err) {
+        console.error('[MEETING-CHAT] History error:', err);
         if (typeof ack === 'function') ack({ error: err.message });
       }
     });

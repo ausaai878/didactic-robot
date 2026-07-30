@@ -541,15 +541,6 @@ function MeetingRoomInner({
 
   const isCameraHardwareOn = !!meeting.cameraStream;
 
-  useEffect(() => {
-    // Auto-enable camera if background blur is toggled ON while camera hardware is OFF
-    if (store.isBackgroundBlurOn && !isCameraHardwareOn) {
-      meeting.startCamera().catch((err) => {
-        console.error('[MeetingRoom] startCamera auto-trigger failed:', err);
-      });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [store.isBackgroundBlurOn, isCameraHardwareOn, meeting.startCamera]);
 
   const localVideoTrack = store.isBackgroundBlurOn && blurredStream
     ? blurredStream.getVideoTracks()?.[0] || null

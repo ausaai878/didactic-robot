@@ -234,6 +234,16 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
       });
     }
 
+    transport.on('connectionstatechange', (state) => {
+      console.log(`[WEBRTC] Transport (${direction}) connectionStateChanged: ${state}`);
+      if (state === 'failed' || state === 'disconnected') {
+        console.warn(`[WEBRTC] Transport (${direction}) ${state}. Triggering automatic transport recovery...`);
+        setTimeout(() => {
+          setRejoinKey((prev) => prev + 1);
+        }, 1000);
+      }
+    });
+
     return transport;
   }, [classId]);
 
@@ -445,7 +455,7 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
     }
     if (cameraStartingRef.current) {
       console.warn('[CAMERA] Camera start already in progress');
-      return;
+      throw new Error('Camera start already in progress');
     }
     cameraStartingRef.current = true;
     try {
@@ -478,19 +488,27 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
       store.setCamOn(true);
       console.log('[CAMERA] producer created, isBackgroundBlurOn:', store.isBackgroundBlurOn);
     } catch (err) {
+      store.setCamOn(false);
+      store.setBackgroundBlur(false);
+      if (originalStreamRef.current) {
+        originalStreamRef.current.getTracks().forEach((t) => t.stop());
+        originalStreamRef.current = null;
+        setCameraStream(null);
+      }
       if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
         if (typeof window !== 'undefined' && window.AndroidBridge?.isAndroidApp?.()) {
-          toast.error('Camera permission is blocked. Opening App Settings...', { duration: 500 });
+          toast.error('Camera permission is blocked. Opening App Settings...', { duration: 1500 });
           setTimeout(() => {
             try { window.AndroidBridge.openAppSettings(); } catch (_) {}
           }, 500);
         } else {
-          toast.error('Camera permission is blocked. Please allow camera access in browser settings and reload.', { duration: 500 });
+          toast.error('Camera permission is blocked. Please allow camera access in browser settings.', { duration: 1500 });
         }
       } else {
-        toast.error('Camera access denied', { duration: 500 });
+        toast.error('Camera access denied', { duration: 1500 });
       }
       console.error('[CAMERA] error:', err);
+      throw err;
     } finally {
       cameraStartingRef.current = false;
     }
@@ -810,7 +828,6 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
   // ── Toggle camera ──────────────────────────────────────────────────────────
   const toggleCamera = useCallback(async () => {
     const isTurningOn = !store.isCamOn;
-    // OPTIMISTIC INSTANT UPDATE (0ms)
     store.setCamOn(isTurningOn);
     try {
       if (isTurningOn) {
@@ -820,7 +837,8 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
         await stopCamera();
       }
     } catch (err) {
-      store.setCamOn(!isTurningOn); // Rollback on failure
+      store.setCamOn(false);
+      store.setBackgroundBlur(false);
       console.error('[CAMERA] Toggle failed:', err);
     }
   }, [store.isCamOn, startCamera, stopCamera, store]);
@@ -846,7 +864,9 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
         await startCamera();
       } catch (err) {
         console.error('[BLUR-TOGGLE] Automatic camera restart failed:', err);
+        store.setCamOn(false);
         store.setBackgroundBlur(false);
+        socketMeeting.toggleBackgroundBlur(false).catch(() => {});
       }
     } else {
       // Camera is currently OFF — keep current behavior exactly as it is
@@ -857,7 +877,9 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
         try {
           await startCamera();
         } catch (err) {
+          store.setCamOn(false);
           store.setBackgroundBlur(false);
+          socketMeeting.toggleBackgroundBlur(false).catch(() => {});
         }
       }
     }

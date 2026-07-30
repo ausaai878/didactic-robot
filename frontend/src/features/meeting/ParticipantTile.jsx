@@ -119,8 +119,9 @@ const ParticipantTile = memo(function ParticipantTile({
     };
   }, [activeVideoTrack, track, userId, isLocal, size]);
 
+  const localMicOn = useMeetingStore((s) => s.isMicOn);
   const hasVideo = !!activeVideoTrack;
-  const micOn = !!mediaState?.mic;
+  const micOn = isLocal ? localMicOn : (!!mediaState?.mic || isSpeaking);
 
   const initials = typeof name === 'string'
     ? name

@@ -234,19 +234,9 @@ const userSocketMap = new Map();
 io.on('connection', (socket) => {
   console.log('New client connected:', socket.id);
 
-  // Register user socket — disconnect previous socket for same user
+  // Register user socket — join user room for multi-tab support
   socket.on('register-user', (userId) => {
     if (!userId) return;
-    const prevSocketId = userSocketMap.get(String(userId));
-    if (prevSocketId && prevSocketId !== socket.id) {
-      const prevSocket = io.sockets.sockets.get(prevSocketId);
-      if (prevSocket) {
-        prevSocket.emit('session-invalidated', {
-          message: 'You have been logged in on another device.',
-        });
-        prevSocket.disconnect(true);
-      }
-    }
     userSocketMap.set(String(userId), socket.id);
     socket.userId = String(userId);
     socket.join(`user-${userId}`);

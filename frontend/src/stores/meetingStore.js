@@ -75,6 +75,9 @@ const useMeetingStore = create((set, get) => ({
   isTeacherPresent: true, // Default to true, updated by socket events
   isMutedByTeacher: false,
 
+  // ── Pending State ────────────────────────────────────────────────────────
+  pendingMediaStates: {},
+
   // ── Actions ───────────────────────────────────────────────────────────────
 
   setConnected: (v) => set({ isConnected: v }),
@@ -117,29 +120,60 @@ const useMeetingStore = create((set, get) => ({
   clearConsumers: () => set({ consumers: {} }),
 
   // Peers
-  setPeers: (peers) => set({ peers: (peers || []).filter(Boolean) }),
+  setPeers: (peers) => set((s) => {
+    const validPeers = (peers || []).filter(Boolean).map(p => {
+      if (s.pendingMediaStates[p.userId]) {
+        return { ...p, mediaState: { ...(p.mediaState || {}), ...s.pendingMediaStates[p.userId] } };
+      }
+      return p;
+    });
+    return { peers: validPeers };
+  }),
   addPeer: (peer) =>
     set((s) => {
       if (!peer || !peer.userId) return {};
+      const pendingState = s.pendingMediaStates[peer.userId];
+      const peerToMerge = pendingState 
+        ? { ...peer, mediaState: { ...(peer.mediaState || {}), ...pendingState } } 
+        : peer;
+      
       const exists = (s.peers || []).find((p) => p && String(p.userId) === String(peer.userId));
       if (exists) {
         // Update existing peer state (e.g. after reconnect)
         return {
           peers: (s.peers || []).map((p) =>
-            p && String(p.userId) === String(peer.userId) ? { ...p, ...peer } : p
+            p && String(p.userId) === String(peer.userId) ? { ...p, ...peerToMerge } : p
           ).filter(Boolean),
         };
       }
-      return { peers: [...(s.peers || []).filter(Boolean), peer] };
+      return { peers: [...(s.peers || []).filter(Boolean), peerToMerge] };
     }),
   removePeer: (userId) =>
-    set((s) => ({ peers: (s.peers || []).filter((p) => p && String(p.userId) !== String(userId)) })),
+    set((s) => {
+      const newPending = { ...s.pendingMediaStates };
+      delete newPending[userId];
+      return { 
+        peers: (s.peers || []).filter((p) => p && String(p.userId) !== String(userId)),
+        pendingMediaStates: newPending
+      };
+    }),
   updatePeerMediaState: (userId, mediaState) =>
-    set((s) => ({
-      peers: (s.peers || []).map((p) =>
-        p && String(p.userId) === String(userId) ? { ...p, mediaState: { ...(p.mediaState || {}), ...mediaState } } : p
-      ).filter(Boolean),
-    })),
+    set((s) => {
+      const exists = (s.peers || []).find((p) => p && String(p.userId) === String(userId));
+      if (!exists) {
+        return {
+          pendingMediaStates: {
+            ...s.pendingMediaStates,
+            [userId]: { ...(s.pendingMediaStates[userId] || {}), ...mediaState }
+          }
+        };
+      }
+      return {
+        peers: (s.peers || []).map((p) =>
+          p && String(p.userId) === String(userId) ? { ...p, mediaState: { ...(p.mediaState || {}), ...mediaState } } : p
+        ).filter(Boolean),
+      };
+    }),
 
   // Active speakers
   setActiveSpeakers: (speakers) => set({ activeSpeakers: speakers }),
@@ -195,7 +229,7 @@ const useMeetingStore = create((set, get) => ({
       networkQuality: 4, isLowBandwidth: false,
       isChatOpen: false, unreadChatCount: 0, isParticipantsOpen: false,
       error: null, isJoining: false, isJoined: false,
-      isMutedByTeacher: false,
+      isMutedByTeacher: false, pendingMediaStates: {},
     }),
 }));
 

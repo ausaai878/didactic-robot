@@ -148,22 +148,10 @@ export default function AudioRenderer({ consumers }) {
           ref={(el) => { 
             if (el) {
               audioRefs.current[producerId] = el;
-              // Set audio attributes
               el.volume = 1.0;
               el.muted = false;
-              if (consumer.track) {
-                const currentTrackId = el.srcObject?.getAudioTracks()?.[0]?.id;
-                if (currentTrackId !== consumer.track.id) {
-                  try {
-                    el.srcObject = new MediaStream([consumer.track]);
-                    el.play().catch((err) => {
-                      console.warn(`[AUDIO-PLAY-REF] Play failed for ${producerId}:`, err.message);
-                    });
-                  } catch (err) {
-                    console.error('[AUDIO-REF-ATTACH] Error attaching:', err);
-                  }
-                }
-              }
+            } else {
+              delete audioRefs.current[producerId];
             }
           }}
           autoPlay
@@ -178,6 +166,7 @@ export default function AudioRenderer({ consumers }) {
           onPause={(e) => {
             console.warn(`[AUDIO] Audio paused for ${producerId}, attempting resume`);
             // Auto-resume if paused
+
             setTimeout(() => {
               if (e.target.paused && e.target.srcObject) {
                 e.target.play().catch(() => {});

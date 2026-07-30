@@ -112,7 +112,7 @@ export const meeting = {
 
   startScreenShare: () => emitWithAck('startScreenShare', {}),
   stopScreenShare: () => emitWithAck('stopScreenShare', {}),
-  toggleBackgroundBlur: (isBlurOn) => emitWithAck('toggleBackgroundBlur', { isBlurOn }),
+  toggleBackgroundBlur: (blurEnabled) => emitWithAck('toggleBackgroundBlur', { blurEnabled }),
 
   startRecording: (classId) => emitWithAck('startRecording', { classId }),
   stopRecording: (classId) => emitWithAck('stopRecording', { classId }),

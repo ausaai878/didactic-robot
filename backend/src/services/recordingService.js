@@ -42,8 +42,8 @@ const RECORDINGS_PARTS   = path.join(RECORDINGS_DIR, 'parts');
 const MAX_PART_MS = 30 * 60 * 1000;
 
 // Minimum FFmpeg lifetime before a producer-change restart is allowed.
-// 8s is enough — must be > analyzeduration (4s) + buffer
-const MIN_FFMPEG_LIFETIME_MS = 8_000;
+// 15s ensures each recording part has meaningful content and prevents cascade restarts
+const MIN_FFMPEG_LIFETIME_MS = 15_000;
 
 // Max consecutive "no data" failures before we give up restarting
 const MAX_NODATARETRIES = 8;
@@ -61,8 +61,13 @@ const PART_MIN_SIZE_BYTES = 32 * 1024;
 // Defer restart on producer-change events (ms) — gives ffmpeg time to clean up
 const DEFER_RESTART_MS = 1_000;
 
-// Small grace period after producer event before considering a restart
-const PRODUCER_SETTLE_MS = 1_000;
+// Grace period after any producer event before considering a restart.
+// 3s absorbs rapid-fire join/leave/camera-toggle events in a classroom.
+const PRODUCER_SETTLE_MS = 3_000;
+
+// Extra deferral when ONLY video changes but audio producers are the same.
+// 5s batches multiple camera on/off events so audio is never interrupted.
+const VIDEO_ONLY_DEFER_MS = 5_000;
 
 // Target recording frame rate for transcoding/layout rendering (15 fps gives smooth fluid video)
 const REC_FPS = 15;
@@ -258,6 +263,9 @@ async function startRecording(classId) {
       parts:              [],
       currentProducerIds: 'INITIAL',
       currentLayoutKey:   null,
+      currentAudioLayoutKey: null,   // tracks audio producers separately for video-only diff detection
+      pendingLayoutKey:   null,
+      pendingAudioLayoutKey: null,
       recordingId:        null,
       startedAt:          new Date(),
       isStopping:         false,
@@ -272,6 +280,14 @@ async function startRecording(classId) {
       restartBackoffMs:   3000,
       totalRestarts:      0,
     };
+    
+    const ROLLOVER_MS = 10 * 60 * 1000;
+    // Rollover logic: stop ffmpeg safely every 10 minutes to write file part
+    session.rolloverInterval = setInterval(() => {
+      info(`[REC ${classId}] ⏱️ Rollover triggered (${ROLLOVER_MS/60000}m)`);
+      _tryStartFfmpeg(classId, true).catch(console.error);
+    }, ROLLOVER_MS);
+
     activeSessions.set(String(classId), session);
 
     // Create DB row immediately
@@ -604,7 +620,7 @@ function buildFfmpegFilterComplex(streams, tiles, cameraOffPeers, sdpIdx, videoO
   return { fc, vLabel, aLabel };
 }
 
-async function _tryStartFfmpeg(classId) {
+async function _tryStartFfmpeg(classId, forceRestart = false) {
   const session = activeSessions.get(String(classId));
   if (!session || session.isStopping) return;
 
@@ -616,14 +632,14 @@ async function _tryStartFfmpeg(classId) {
     const idealAudioIds = audioProd.map(p => p.producerId).sort().join(',');
     const newLayoutKey = `${idealVideoIds}|${idealAudioIds}`;
 
-    if (session.currentLayoutKey === newLayoutKey) {
+    if (!forceRestart && session.currentLayoutKey === newLayoutKey) {
       return;
     }
 
-    if (session.pendingLayoutKey === newLayoutKey) {
-      if (!session.producerDebounce) {
+    if (forceRestart || session.pendingLayoutKey === newLayoutKey) {
+      if (forceRestart || !session.producerDebounce) {
         const elapsed = Date.now() - (session.ffmpegStartTime || 0);
-        if (elapsed < MIN_FFMPEG_LIFETIME_MS) {
+        if (!forceRestart && elapsed < MIN_FFMPEG_LIFETIME_MS) {
           const remaining = MIN_FFMPEG_LIFETIME_MS - elapsed;
           info(`[REC ${classId}] ⏳ Deferring layout kill (FFmpeg PID ${session.ffmpegPid} only running for ${Math.round(elapsed/1000)}s, minimum is ${MIN_FFMPEG_LIFETIME_MS/1000}s)`);
           if (session.producerDebounce) clearTimeout(session.producerDebounce);
@@ -634,7 +650,7 @@ async function _tryStartFfmpeg(classId) {
           return;
         }
 
-        info(`[REC ${classId}] 🔪 Pausing consumers and killing old FFmpeg PID ${session.ffmpegPid} to apply new layout`);
+        info(`[REC ${classId}] 🔪 Pausing consumers and killing old FFmpeg PID ${session.ffmpegPid} (forceRestart=${forceRestart})`);
         for (const c of session.consumers) {
           try { await c.pause(); } catch (_) {}
         }
@@ -647,14 +663,26 @@ async function _tryStartFfmpeg(classId) {
       }
       return;
     } else {
-      info(`[REC ${classId}] 🔀 Layout changed: video=${idealVideoIds || '∅'} audio=${idealAudioIds.split(',').filter(Boolean).length} (restarts so far: ${session.totalRestarts})`);
+      // Detect whether this is a video-only change or an audio change.
+      // Video-only changes (camera on/off) use a longer debounce to avoid
+      // interrupting audio continuity. Audio changes (new mic, user leaves)
+      // use the standard debounce and require a restart sooner.
+      const audioChanged = session.currentAudioLayoutKey !== null && session.currentAudioLayoutKey !== idealAudioIds;
+      const isVideoOnlyChange = !audioChanged && idealAudioIds === (session.currentAudioLayoutKey || idealAudioIds);
+      const debounceMs = isVideoOnlyChange ? VIDEO_ONLY_DEFER_MS : PRODUCER_SETTLE_MS;
+
+      if (isVideoOnlyChange) {
+        info(`[REC ${classId}] 📹 Video-only layout change (audio unchanged) — using ${debounceMs/1000}s debounce to preserve audio: video=${idealVideoIds || '∅'} (restarts so far: ${session.totalRestarts})`);
+      } else {
+        info(`[REC ${classId}] 🔀 Layout changed: video=${idealVideoIds || '∅'} audio=${idealAudioIds.split(',').filter(Boolean).length} (restarts so far: ${session.totalRestarts})`);
+      }
       session.pendingLayoutKey = newLayoutKey;
 
       if (session.producerDebounce) clearTimeout(session.producerDebounce);
       session.producerDebounce = setTimeout(() => {
         session.producerDebounce = null;
         _tryStartFfmpeg(classId).catch(console.error);
-      }, PRODUCER_SETTLE_MS);
+      }, debounceMs);
       return;
     }
   }
@@ -695,9 +723,12 @@ async function _tryStartFfmpeg(classId) {
   ].sort().join(',');
 
   const newLayoutKey = `${videoProd.map(p => p.producerId).sort().join(',')}|${audioProd.map(p => p.producerId).sort().join(',')}`;
-  session.currentLayoutKey = newLayoutKey;
-  session.pendingLayoutKey = null;
+  session.currentLayoutKey      = newLayoutKey;
+  session.currentAudioLayoutKey = audioProd.map(p => p.producerId).sort().join(',');
+  session.pendingLayoutKey      = null;
+  session.pendingAudioLayoutKey = null;
   session._wasKilledForDebounce = false;
+
 
   for (const c of session.consumers)      try { c.close(); } catch (_) {}
   for (const t of session.plainTransports) try { t.close(); } catch (_) {}
@@ -937,9 +968,9 @@ async function _tryStartFfmpeg(classId) {
     '-stats',
     '-protocol_whitelist', 'file,pipe,udp,rtp',
     '-use_wallclock_as_timestamps', '1',
-    '-fflags', '+genpts',
-    '-rtbufsize', '15M',
-    '-thread_queue_size', '2048',
+    '-fflags', '+genpts+discardcorrupt',
+    '-rtbufsize', '32M',          // Larger buffer to absorb brief RTP interruptions
+    '-thread_queue_size', '4096', // Higher queue to avoid frame drops during busy moments
     '-threads', '1',
     '-analyzeduration', '1000000',
     '-probesize', '1000000',
@@ -948,23 +979,49 @@ async function _tryStartFfmpeg(classId) {
 
   let videoIdx = 0;
   let audioIdx = 0;
+  // Collect audio stream indices for filter building
+  const audioMapIndices = [];
   for (const s of streams) {
     if (s.kind === 'video') {
       ffmpegArgs.push('-map', `0:v:${videoIdx++}`);
     } else if (s.kind === 'audio') {
-      ffmpegArgs.push('-map', `0:a:${audioIdx++}`);
+      audioMapIndices.push(audioIdx++);
+    }
+  }
+
+  // Build audio filter: aresample=async=1000 fills short RTP silence gaps with silence
+  // instead of dropping audio, preventing audible gaps/clicks in the recording.
+  if (audioMapIndices.length > 0) {
+    const filterParts = audioMapIndices.map((i, fi) =>
+      `[0:a:${i}]aresample=async=1000:min_hard_comp=0.100000:first_pts=0[aout${fi}]`
+    ).join(';');
+    const outLabels = audioMapIndices.map((_, fi) => `[aout${fi}]`).join('');
+    let audioFilterStr;
+    if (audioMapIndices.length === 1) {
+      audioFilterStr = filterParts;
+      ffmpegArgs.push('-filter_complex', audioFilterStr);
+      ffmpegArgs.push('-map', '[aout0]');
+    } else {
+      audioFilterStr = `${filterParts};${outLabels}amix=inputs=${audioMapIndices.length}:duration=longest:dropout_transition=0:normalize=0[amixed]`;
+      ffmpegArgs.push('-filter_complex', audioFilterStr);
+      ffmpegArgs.push('-map', '[amixed]');
     }
   }
 
   ffmpegArgs.push(
     '-c:v', 'copy',
-    '-c:a', 'copy',
+    '-c:a', 'aac',           // Transcode audio to AAC during live capture for resilient encoding
+    '-b:a', '128k',
+    '-ar', '48000',
+    '-ac', '2',
     '-flush_packets', '1',
+    '-max_muxing_queue_size', '4096',
     '-f', 'matroska',
     '-y', partPath
   );
 
-  info(`[REC ${classId}] 🚀 Spawning raw FFmpeg copy | video=${videoIdx} audio=${audioIdx} | restart#${session.totalRestarts}`);
+  info(`[REC ${classId}] 🚀 Spawning FFmpeg (aresample+AAC) | video=${videoIdx} audio=${audioMapIndices.length} | restart#${session.totalRestarts}`);
+
 
   const ffmpeg = spawn('ffmpeg', ffmpegArgs, {
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -1639,19 +1696,32 @@ async function _mergeParts(classId, recordingId, parts) {
           const minStart = allStarts.length > 0 ? Math.min(...allStarts) : 0;
           videoOffset = videoStartVal !== null ? Math.max(0, videoStartVal - minStart) : 0;
 
-          for (let i = 0; i < metaAudioStreams.length; i++) {
-            const as = metaAudioStreams[i];
-            if (i < actualAudioCount) {
-              as.fileStreamIdx = i;
-              const streamStartTimeStr = audioStreamsInFile[i]?.start_time;
-              const streamStartTime = parseFloat(streamStartTimeStr);
-              const audioStart = isNaN(streamStartTime) ? 0 : streamStartTime;
-              const offset = Math.max(0, audioStart - minStart);
-              as.startTimeOffset = offset;
-              info(`[SYNC INFO] [REC ${classId}] Audio stream a:${i} (user: ${as.userId}) start_time=${audioStart.toFixed(3)}s, min_start=${minStart.toFixed(3)}s. Calculated offset = ${offset.toFixed(3)}s. Applying alignment filter.`);
-              activeAudioStreams.push(as);
-            } else {
-              info(`[REC ${classId}] Audio stream a:${i} not present in file; skipping from mix`);
+          // Detect pre-mixed single AAC audio (produced by new live capture pipeline):
+          // the MKV has 1 audio stream but metadata lists multiple sources.
+          // In this case the audio is already mixed and encoded — map it directly.
+          const isPreMixedAac = actualAudioCount === 1 && metaAudioStreams.length > 1 &&
+            audioStreamsInFile[0]?.codec_name === 'aac';
+
+          if (isPreMixedAac) {
+            info(`[REC ${classId}] 🎙️ Pre-mixed AAC audio detected (${metaAudioStreams.length} source mics → 1 stream). Mapping directly.`);
+            // Treat as a single already-mixed audio stream
+            const singleAs = { ...metaAudioStreams[0], fileStreamIdx: 0, startTimeOffset: 0 };
+            activeAudioStreams.push(singleAs);
+          } else {
+            for (let i = 0; i < metaAudioStreams.length; i++) {
+              const as = metaAudioStreams[i];
+              if (i < actualAudioCount) {
+                as.fileStreamIdx = i;
+                const streamStartTimeStr = audioStreamsInFile[i]?.start_time;
+                const streamStartTime = parseFloat(streamStartTimeStr);
+                const audioStart = isNaN(streamStartTime) ? 0 : streamStartTime;
+                const offset = Math.max(0, audioStart - minStart);
+                as.startTimeOffset = offset;
+                info(`[SYNC INFO] [REC ${classId}] Audio stream a:${i} (user: ${as.userId}) start_time=${audioStart.toFixed(3)}s, min_start=${minStart.toFixed(3)}s. Calculated offset = ${offset.toFixed(3)}s. Applying alignment filter.`);
+                activeAudioStreams.push(as);
+              } else {
+                info(`[REC ${classId}] Audio stream a:${i} not present in file; skipping from mix`);
+              }
             }
           }
 
@@ -1660,14 +1730,19 @@ async function _mergeParts(classId, recordingId, parts) {
           hasAudioInFile = activeAudioStreams.length > 0;
 
           const { fc, vLabel, aLabel } = buildFfmpegFilterComplex(finalStreams, finalTiles, meta.cameraOffPeers || [], 0, videoOffset);
-          info(`[REC ${classId}] Transcoding raw MKV part ${path.basename(part.path)} with layout (${Math.round(partDuration)}s) | videoStream=${hasVideoInFile} audioStream=${hasAudioInFile}`);
+          info(`[REC ${classId}] Transcoding raw MKV part ${path.basename(part.path)} with layout (${Math.round(partDuration)}s) | videoStream=${hasVideoInFile} audioStream=${hasAudioInFile} preMixedAac=${isPreMixedAac}`);
           
           let inputArgs = `-i '${part.path}'`;
           if (!hasAudioInFile) {
             inputArgs = `-i '${part.path}' -f lavfi -i "anullsrc=r=48000:cl=stereo"`;
           }
 
-          const cmd = `ffmpeg -nostdin -y -loglevel warning -stats ${inputArgs} -filter_complex "${fc}" -map "${vLabel}" -fps_mode cfr -c:v libx264 -preset ultrafast -crf 28 -pix_fmt yuv420p -map "${aLabel}" -c:a aac -b:a 96k -ar 48000 -ac 2 -max_muxing_queue_size 2048 -t ${partDuration} -f mpegts '${processedTsPath}'`;
+          // Use -c:a copy if audio is already AAC (pre-mixed), otherwise re-encode
+          const audioCodecArgs = isPreMixedAac
+            ? `-c:a copy`
+            : `-c:a aac -b:a 96k -ar 48000 -ac 2`;
+
+          const cmd = `ffmpeg -nostdin -y -loglevel warning -stats ${inputArgs} -filter_complex "${fc}" -map "${vLabel}" -fps_mode cfr -c:v libx264 -preset ultrafast -crf 28 -pix_fmt yuv420p -map "${aLabel}" ${audioCodecArgs} -max_muxing_queue_size 2048 -t ${partDuration} -f mpegts '${processedTsPath}'`;
           
           await new Promise((resolve, reject) => {
             exec(cmd, { maxBuffer: 50 * 1024 * 1024, timeout: 1800000 }, (err) => {

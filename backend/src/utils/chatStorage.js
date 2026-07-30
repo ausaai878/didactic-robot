@@ -72,9 +72,21 @@ function saveBatchChat(batchId, messages, type) {
   try {
     const jsonData = JSON.stringify(messages);
     const encryptedData = encrypt(jsonData);
-    fs.writeFileSync(filePath, encryptedData);
+    fs.writeFileSync(filePath, encryptedData, 'utf8');
     return true;
   } catch (error) {
+    if (error.code === 'EACCES' || error.code === 'EPERM') {
+      try {
+        if (fs.existsSync(filePath)) fs.chmodSync(filePath, 0o666);
+        fs.chmodSync(CHAT_DIR, 0o777);
+        const jsonData = JSON.stringify(messages);
+        const encryptedData = encrypt(jsonData);
+        fs.writeFileSync(filePath, encryptedData, 'utf8');
+        return true;
+      } catch (retryErr) {
+        console.error('Error saving chat file after chmod retry:', retryErr.message);
+      }
+    }
     console.error('Error saving chat file:', error);
     return false;
   }
