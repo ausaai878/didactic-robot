@@ -35,60 +35,19 @@ const STUDENT_VIDEO_ENCODINGS = [
   { rid: 'r2', scaleResolutionDownBy: 1, maxBitrate: 1_000_000, scalabilityMode: 'L1T3' },
 ];
 
-// Helper to keep audio tracks alive by mixing a nearly silent oscillator
-// This prevents Chrome from stopping RTP packets during silence, which blocks FFmpeg's amix
+// Helper to maintain native track properties while applying ideal WebRTC constraints.
+// CRITICAL: We MUST NOT pass mic tracks through Web Audio API createMediaStreamDestination,
+// because Web Audio destination nodes strip browser/hardware Acoustic Echo Cancellation (AEC),
+// causing severe microphone echo and screen share audio feedback loops!
 function keepAudioTrackAlive(originalTrack) {
-  try {
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
-    const dest = ctx.createMediaStreamDestination();
-    
-    const originalStream = new MediaStream([originalTrack]);
-    const source = ctx.createMediaStreamSource(originalStream);
-    source.connect(dest);
-    
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    // Non-zero gain to completely defeat browser silence suppression
-    gain.gain.value = 0.0001; 
-    osc.connect(gain);
-    gain.connect(dest);
-    osc.start();
-    
-    const newTrack = dest.stream.getAudioTracks()[0];
-    newTrack._audioCtx = ctx;
-
-    const resumeCtx = () => {
-      if (ctx && ctx.state === 'suspended') {
-        ctx.resume().catch(() => {});
-      }
-    };
-
-    // Explicitly resume the AudioContext to ensure the oscillator is active
-    if (ctx.state === 'suspended') {
-      ctx.resume().catch(err => console.warn('[AUDIO] Failed to resume keepAudioTrackAlive ctx:', err));
-    }
-
-    document.addEventListener('click', resumeCtx);
-    document.addEventListener('touchstart', resumeCtx);
-    document.addEventListener('keydown', resumeCtx);
-    
-    const cleanup = () => {
-      document.removeEventListener('click', resumeCtx);
-      document.removeEventListener('touchstart', resumeCtx);
-      document.removeEventListener('keydown', resumeCtx);
-      try { osc.stop(); } catch (_) {}
-      try { ctx.close(); } catch (_) {}
-    };
-    
-    originalTrack.addEventListener('ended', cleanup);
-    newTrack.addEventListener('ended', cleanup);
-    
-    // Pass along original track ID for consistency if needed
-    return newTrack;
-  } catch (err) {
-    console.warn('[AUDIO] Failed to apply silence generator, using original track:', err);
-    return originalTrack;
+  if (originalTrack && typeof originalTrack.applyConstraints === 'function') {
+    originalTrack.applyConstraints({
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    }).catch(err => console.warn('[AUDIO] Could not apply audio track constraints:', err));
   }
+  return originalTrack;
 }
 
 function playHandRaiseChime() {
@@ -166,21 +125,17 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
   const prevQueueLengthRef = useRef(0);
   const isMuteCooldownRef = useRef(false);
   const muteCooldownTimeoutRef = useRef(null);
+  const isMobileMicOverriddenRef = useRef(false);
+  const startMicRef = useRef(null);
   const [cameraStream, setCameraStream] = useState(null);
+  const [screenStream, setScreenStream] = useState(null);
 
   // isModerator comes from prop (passed by page) — sync into store immediately
   // so the join flow can read it from store.isModerator
   useEffect(() => {
     store.setModerator(isModerator);
     store.setClassId(classId);
-    if (classInfo) {
-      // Derive isPresentationMode from is_english_class (set by teacher when scheduling)
-      // so controls are hidden for students before the socket joinRoom response arrives.
-      store.setClassInfo({
-        ...classInfo,
-        isPresentationMode: classInfo.is_english_class === true || classInfo.isPresentationMode === true,
-      });
-    }
+    if (classInfo) store.setClassInfo(classInfo);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isModerator, classId, classInfo]);
 
@@ -226,6 +181,7 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
     if (screenStreamRef.current) {
       screenStreamRef.current.getTracks().forEach((t) => t.stop());
       screenStreamRef.current = null;
+      setScreenStream(null);
     }
 
     if (networkPollRef.current) {
@@ -354,13 +310,13 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
       console.error(`Failed to consume ${kind} from ${userId}:`, err.message);
     }
   }, [store]);
-
   // ── Shared screen-share cleanup (avoids double-call between stopScreenShare and trackended) ──
   const cleanupScreenShare = useCallback(async () => {
     console.log('[MEETING] Cleaning up screen share');
     if (screenStreamRef.current) {
       screenStreamRef.current.getTracks().forEach((t) => t.stop());
       screenStreamRef.current = null;
+      setScreenStream(null);
     }
     
     // Close screen video producer
@@ -384,6 +340,27 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
       await socketMeeting.closeProducer(pid).catch(() => {});
       console.log('[MEETING] Screen audio producer closed');
     }
+
+    // If microphone was overridden by mobile native stream, close the mic producer and restore local mic
+    if (isMobileMicOverriddenRef.current) {
+      isMobileMicOverriddenRef.current = false;
+      const micProducer = localProducersRef.current['mic'];
+      if (micProducer) {
+        const pid = micProducer.id;
+        delete localProducersRef.current['mic'];
+        store.removeLocalProducer('mic');
+        try { micProducer.close(); } catch (_) {}
+        await socketMeeting.closeProducer(pid).catch(() => {});
+        console.log('[MEETING] Overridden mobile mic producer closed');
+      }
+      
+      // Restore normal local microphone if it was enabled
+      if (store.isMicOn) {
+        if (startMicRef.current) {
+          await startMicRef.current().catch(err => console.error('[MEETING] Failed to restore local mic:', err));
+        }
+      }
+    }
     
     store.setScreenSharing(false);
     store.setScreenShare(null, null);
@@ -391,10 +368,12 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
     // Notify others that layout should return to grid
     socketRef.current?.emit('changeLayout', { layout: 'grid' });
   }, [store]);
-
   // ── Produce local track ────────────────────────────────────────────────────
   const produceTrack = useCallback(async (track, source) => {
-    if (!sendTransportRef.current) return;
+    if (!sendTransportRef.current) {
+      console.error(`[PRODUCE] ❌ No send transport available for ${source} — cannot produce`);
+      throw new Error('Send transport not available');
+    }
 
     const isVideo = track.kind === 'video';
     const isScreenShare = source === 'screen';
@@ -402,8 +381,8 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
     
     const encodings = isVideo
       ? (isScreenShare
-          ? [{ maxBitrate: 3_000_000 }]  // Higher bitrate for screen
-          : isModerator ? TEACHER_VIDEO_ENCODINGS : STUDENT_VIDEO_ENCODINGS)
+          ? [{ maxBitrate: 2_500_000, maxFramerate: 30 }]  // High quality 2.5 Mbps screen sharing
+          : (isModerator ? TEACHER_VIDEO_ENCODINGS : STUDENT_VIDEO_ENCODINGS)) // 3-layer simulcast for camera!
       : undefined;
 
     const producer = await sendTransportRef.current.produce({
@@ -411,8 +390,8 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
       encodings,
       codecOptions: isVideo ? {
         videoGoogleStartBitrate: isScreenShare ? 1500 : 1000,
-        videoGoogleMaxBitrate: isScreenShare ? 3000 : (isModerator ? 1500 : 1000),
-        videoGoogleMinBitrate: 100,
+        videoGoogleMaxBitrate: isScreenShare ? 2500 : (isModerator ? 1800 : 1200),
+        videoGoogleMinBitrate: 150,
       } : {
         opusStereo: false,
         opusDtx: false,  // CRITICAL FIX: Disable DTX so FFmpeg amix doesn't drop silent streams
@@ -427,8 +406,23 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
     store.setLocalProducer(source, producer.id);
 
     producer.on('trackended', () => {
+      console.warn(`[PRODUCE] ⚠️ Track ended for source=${source}, producerId=${producer.id}`);
       if (source === 'screen') {
         cleanupScreenShare();
+      }
+      if (source === 'mic') {
+        // Mic track died — clean up stale producer so toggleMic starts fresh
+        console.warn('[PRODUCE] Mic track ended. Cleaning up stale mic producer.');
+        delete localProducersRef.current['mic'];
+        store.removeLocalProducer('mic');
+        store.setMicOn(false);
+        socketMeeting.closeProducer(producer.id).catch(() => {});
+      }
+      if (source === 'screenAudio') {
+        console.warn('[PRODUCE] Screen audio track ended. Cleaning up.');
+        delete localProducersRef.current['screenAudio'];
+        store.removeLocalProducer('screenAudio');
+        socketMeeting.closeProducer(producer.id).catch(() => {});
       }
     });
 
@@ -444,9 +438,9 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
 
   // ── Start camera ───────────────────────────────────────────────────────────
   const startCamera = useCallback(async () => {
-    const isPresentationMode = store.classInfo?.isPresentationMode === true;
-    if (isPresentationMode && !isModerator) {
-      console.warn('[CAMERA] Denied camera access in presentation mode.');
+    const isEnglish = store.classInfo?.language?.toLowerCase() === 'english';
+    if (isEnglish && !isModerator) {
+      console.warn('[CAMERA] Denied camera access in English class mode.');
       return;
     }
     if (cameraStartingRef.current) {
@@ -481,14 +475,21 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
       // Ensure the track is enabled
       track.enabled = true;
       await produceTrack(track, 'cam');
-      if (store.isBackgroundBlurOn) {
-        store.setCamOn(false);
-      } else {
-        store.setCamOn(true);
-      }
+      store.setCamOn(true);
       console.log('[CAMERA] producer created, isBackgroundBlurOn:', store.isBackgroundBlurOn);
     } catch (err) {
-      toast.error('Camera access denied');
+      if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+        if (typeof window !== 'undefined' && window.AndroidBridge?.isAndroidApp?.()) {
+          toast.error('Camera permission is blocked. Opening App Settings...', { duration: 500 });
+          setTimeout(() => {
+            try { window.AndroidBridge.openAppSettings(); } catch (_) {}
+          }, 500);
+        } else {
+          toast.error('Camera permission is blocked. Please allow camera access in browser settings and reload.', { duration: 500 });
+        }
+      } else {
+        toast.error('Camera access denied', { duration: 500 });
+      }
       console.error('[CAMERA] error:', err);
     } finally {
       cameraStartingRef.current = false;
@@ -497,9 +498,9 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
 
   // ── Start mic ──────────────────────────────────────────────────────────────
   const startMic = useCallback(async () => {
-    const isPresentationMode = store.classInfo?.isPresentationMode === true;
-    if (isPresentationMode && !isModerator) {
-      console.warn('[MIC] Denied microphone access in presentation mode.');
+    const isEnglish = store.classInfo?.language?.toLowerCase() === 'english';
+    if (isEnglish && !isModerator) {
+      console.warn('[MIC] Denied microphone access in English class mode.');
       return;
     }
     if (micStartingRef.current) {
@@ -514,12 +515,12 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
         micStreamRef.current = null;
       }
       
-      // Request microphone with optimal settings for live communication
+      // Request microphone with optimal settings for live communication (explicit AEC & AGC)
       const stream = await navigator.mediaDevices.getUserMedia({ 
         audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
+          echoCancellation: { ideal: true },
+          noiseSuppression: { ideal: true },
+          autoGainControl: { ideal: true },
           sampleRate: 48000,
           channelCount: 1
         } 
@@ -541,12 +542,27 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
       store.setIsMutedByTeacher(false);
       console.log('[MIC] ✅ Microphone producer created');
     } catch (err) {
-      toast.error('Microphone access denied');
+      if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+        if (typeof window !== 'undefined' && window.AndroidBridge?.isAndroidApp?.()) {
+          toast.error('Microphone permission is blocked. Opening App Settings...', { duration: 500 });
+          setTimeout(() => {
+            try { window.AndroidBridge.openAppSettings(); } catch (_) {}
+          }, 500);
+        } else {
+          toast.error('Microphone permission is blocked. Please allow microphone access in browser settings and reload.', { duration: 500 });
+        }
+      } else if (err.message?.includes('Send transport not available')) {
+        toast.error('Connection issue — reconnecting. Please try unmuting again.', { duration: 500 });
+      } else {
+        toast.error('Microphone failed: ' + (err.message || 'Unknown error'), { duration: 500 });
+      }
+      store.setMicOn(false);
       console.error('[MIC] Failed to start microphone:', err);
     } finally {
       micStartingRef.current = false;
     }
   }, [produceTrack, store]);
+  startMicRef.current = startMic;
 
   // ── Stop camera ────────────────────────────────────────────────────────────
   const stopCamera = useCallback(async () => {
@@ -587,6 +603,8 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
     console.log('[MIC] stopped, hardware released');
   }, [store]);
 
+
+
   // ── Toggle mic ─────────────────────────────────────────────────────────────
   const toggleMic = useCallback(async () => {
     if (isMuteCooldownRef.current) {
@@ -595,7 +613,16 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
     }
     const producer = localProducersRef.current['mic'];
     if (producer) {
-      if (producer.paused) {
+      // Guard: if the track is dead (ended), close the stale producer and start fresh
+      if (producer.track && producer.track.readyState === 'ended') {
+        console.warn('[MIC] ⚠️ Producer track is dead (readyState=ended). Closing stale producer and starting fresh mic.');
+        const pid = producer.id;
+        try { producer.close(); } catch (_) {}
+        delete localProducersRef.current['mic'];
+        store.removeLocalProducer('mic');
+        await socketMeeting.closeProducer(pid).catch(() => {});
+        // Fall through to "no active producer" path below to start fresh mic
+      } else if (producer.paused) {
         if (producer.track) {
           producer.track.enabled = true;
         }
@@ -625,6 +652,7 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
             store.setIsMutedByTeacher(false);
           }
         }
+        return;
       } else {
         if (producer.track) {
           producer.track.enabled = false;
@@ -635,8 +663,8 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
         if (typeof window !== 'undefined' && window.AndroidBridge?.updateAudioState) {
           try { window.AndroidBridge.updateAudioState(false); } catch (_) {}
         }
+        return;
       }
-      return;
     }
 
     const screenAudioProducer = localProducersRef.current['screenAudio'];
@@ -679,7 +707,7 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
     // No active producer, start normal mic
     await startMic();
     store.setIsMutedByTeacher(false);
-  }, [startMic, stopMic, store]);
+  }, [startMic, store]);
 
   // ── Set mic state directly ──────────────────────────────────────────────────
   const setMicState = useCallback(async (isOn) => {
@@ -716,75 +744,130 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
     }
 
     if (producer) {
-      if (isOn) {
-        if (producer.track) {
-          producer.track.enabled = true;
-        }
-        await producer.resume();
-        await socketMeeting.resumeProducer(producer.id).catch(() => {});
+      // Guard: if the track is dead (ended), close the stale producer and start fresh
+      if (producer.track && producer.track.readyState === 'ended') {
+        console.warn('[MIC-STATE] ⚠️ Producer track is dead. Closing stale producer.');
+        const pid = producer.id;
+        try { producer.close(); } catch (_) {}
+        delete localProducersRef.current['mic'];
+        store.removeLocalProducer('mic');
+        await socketMeeting.closeProducer(pid).catch(() => {});
+        // Fall through to "no active producer" path below
+      } else if (isOn) {
+        // OPTIMISTIC INSTANT UPDATE (0ms)
         store.setMicOn(true);
         store.setIsMutedByTeacher(false);
         if (typeof window !== 'undefined' && window.AndroidBridge?.updateAudioState) {
           try { window.AndroidBridge.updateAudioState(true); } catch (_) {}
         }
-      } else {
+
         if (producer.track) {
-          producer.track.enabled = false;
+          producer.track.enabled = true;
         }
-        await producer.pause();
-        await socketMeeting.pauseProducer(producer.id).catch(() => {});
+        producer.resume().catch(() => {});
+        socketMeeting.resumeProducer(producer.id).catch((err) => {
+          if (err.message?.includes('HOST_MUTED')) {
+            store.setMicOn(false);
+            store.setIsMutedByTeacher(true);
+            if (typeof window !== 'undefined' && window.AndroidBridge?.updateAudioState) {
+              try { window.AndroidBridge.updateAudioState(false); } catch (_) {}
+            }
+            toast.error('You cannot unmute: Muted by host.', { icon: '🔇', duration: 500 });
+          }
+        });
+        return;
+      } else {
+        // OPTIMISTIC INSTANT UPDATE (0ms)
         store.setMicOn(false);
         if (typeof window !== 'undefined' && window.AndroidBridge?.updateAudioState) {
           try { window.AndroidBridge.updateAudioState(false); } catch (_) {}
         }
+
+        if (producer.track) {
+          producer.track.enabled = false;
+        }
+        producer.pause().catch(() => {});
+        socketMeeting.pauseProducer(producer.id).catch(() => {});
+        return;
       }
-      return;
     }
 
     // No active producer, start normal mic
     if (isOn) {
-      await startMic();
+      store.setMicOn(true);
       store.setIsMutedByTeacher(false);
+      try {
+        await startMic();
+      } catch (err) {
+        store.setMicOn(false);
+      }
     } else {
+      store.setMicOn(false);
       await stopMic();
     }
   }, [startMic, stopMic, store]);
 
   // ── Toggle camera ──────────────────────────────────────────────────────────
   const toggleCamera = useCallback(async () => {
-    if (store.isCamOn) {
-      await stopCamera();
-    } else {
-      // Turn OFF background blur if we are turning ON the normal camera
-      store.setBackgroundBlur(false);
-      await startCamera();
+    const isTurningOn = !store.isCamOn;
+    // OPTIMISTIC INSTANT UPDATE (0ms)
+    store.setCamOn(isTurningOn);
+    try {
+      if (isTurningOn) {
+        store.setBackgroundBlur(false);
+        await startCamera();
+      } else {
+        await stopCamera();
+      }
+    } catch (err) {
+      store.setCamOn(!isTurningOn); // Rollback on failure
+      console.error('[CAMERA] Toggle failed:', err);
     }
   }, [store.isCamOn, startCamera, stopCamera, store]);
 
-  // ── Toggle background blur ─────────────────────────────────────────────────
   const toggleBackgroundBlur = useCallback(async () => {
-    if (store.isBackgroundBlurOn) {
-      // Turn camera completely OFF
-      store.setBackgroundBlur(false);
+    const wasCamOn = store.isCamOn;
+    const nextBlurState = !store.isBackgroundBlurOn;
+
+    if (wasCamOn) {
+      console.log('[BLUR-TOGGLE] Camera is currently ON. Orchestrating stopCamera -> blur state -> startCamera sequence...');
+      // 1. Programmatically trigger existing Camera OFF action
       await stopCamera();
-    } else {
-      // Turn OFF normal camera mode first
-      store.setCamOn(false);
-      // Turn ON background blur mode
-      store.setBackgroundBlur(true);
-      // If camera hardware was off, start it
-      const producer = localProducersRef.current['cam'];
-      if (!producer) {
+
+      // 2. Short pause to allow media tracks/hardware to fully release
+      await new Promise((r) => setTimeout(r, 150));
+
+      // 3. Update background blur state and sync with room
+      store.setBackgroundBlur(nextBlurState);
+      socketMeeting.toggleBackgroundBlur(nextBlurState).catch(() => {});
+
+      // 4. Automatically trigger existing Camera ON action with blur pipeline
+      try {
         await startCamera();
+      } catch (err) {
+        console.error('[BLUR-TOGGLE] Automatic camera restart failed:', err);
+        store.setBackgroundBlur(false);
+      }
+    } else {
+      // Camera is currently OFF — keep current behavior exactly as it is
+      store.setBackgroundBlur(nextBlurState);
+      socketMeeting.toggleBackgroundBlur(nextBlurState).catch(() => {});
+
+      if (nextBlurState) {
+        try {
+          await startCamera();
+        } catch (err) {
+          store.setBackgroundBlur(false);
+        }
       }
     }
-  }, [store.isBackgroundBlurOn, startCamera, stopCamera, store]);
+  }, [store.isBackgroundBlurOn, store.isCamOn, startCamera, stopCamera, store]);
 
   // ── Start screen share ─────────────────────────────────────────────────────
   const startScreenShare = useCallback(async () => {
-    const isPresentationMode = store.classInfo?.isPresentationMode === true;
-    if (isPresentationMode && !isModerator) {
-      console.warn('[SCREEN] Denied screen sharing in presentation mode.');
+    const isEnglish = store.classInfo?.language?.toLowerCase() === 'english';
+    if (isEnglish && !isModerator) {
+      console.warn('[SCREEN] Denied screen sharing in English class mode.');
       return;
     }
     if (!navigator.mediaDevices?.getDisplayMedia) {
@@ -798,8 +881,8 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
         video: { 
           width: { ideal: 1920 }, 
           height: { ideal: 1080 }, 
-          frameRate: { ideal: 30, max: 30 },
-          contentHint: 'motion'
+          frameRate: { ideal: 15, max: 20 },
+          contentHint: 'detail'
         },
         audio: {
           echoCancellation: false,
@@ -815,6 +898,7 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
       });
       
       screenStreamRef.current = stream;
+      setScreenStream(stream);
       
       const videoTracks = stream.getVideoTracks();
       const audioTracks = stream.getAudioTracks();
@@ -837,6 +921,7 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
         videoTrack.onended = () => {
           console.log('[SCREEN] Video track ended');
           screenStreamRef.current = null;
+          setScreenStream(null);
           cleanupScreenShare();
         };
       }
@@ -928,13 +1013,13 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
       const wasMicOn = store.isMicOn;
       console.log('[useMeeting] Pre-screenshare mic state was:', wasMicOn);
 
-      // Stop normal camera but keep microphone to prevent background mic silencing on Android
+      // Stop normal camera
       await stopCamera();
-      // DO NOT call stopMic() on mobile to keep the WebView's microphone track active in the background.
-      // This allows the foreground MeetingKeepAliveService (microphone type) to keep the mic stream active.
-      // await stopMic();
+      // Stop local microphone to prevent hardware conflict and capture natively on mobile instead
+      await stopMic();
 
       screenStreamRef.current = stream;
+      setScreenStream(stream);
       const videoTracks = stream.getVideoTracks();
       const audioTracks = stream.getAudioTracks();
 
@@ -961,14 +1046,24 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
         videoTrack.onended = () => {
           console.log('[useMeeting] Screen video track ended');
           screenStreamRef.current = null;
+          setScreenStream(null);
           cleanupScreenShare();
         };
       } else {
         console.warn('[useMeeting] No video tracks in mobile stream — canvas may not be rendering frames yet');
       }
 
-      // DO NOT produce screenAudio on mobile to prevent conflicts and keep the main WebView mic stream active.
-      console.log('[useMeeting] Mobile screen share: using main WebView mic track instead of screenAudio');
+      // If mobile stream has an audio track, produce it as the main 'mic' track
+      if (audioTracks.length > 0) {
+        const audioTrack = audioTracks[0];
+        audioTrack.enabled = wasMicOn; // Match the pre-screenshare mic state!
+        console.log('[useMeeting] Producing mobile native mic track as main mic:', audioTrack.label, 'enabled:', audioTrack.enabled);
+        await produceTrack(audioTrack, 'mic');
+        isMobileMicOverriddenRef.current = true;
+        console.log('[useMeeting] ✅ Mobile native mic track produced successfully');
+      } else {
+        console.warn('[useMeeting] No audio tracks in mobile stream — native mic might be disabled');
+      }
 
       store.setScreenSharing(true);
       const screenProducer = localProducersRef.current['screen'];
@@ -1007,6 +1102,7 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
         track.onended = () => {
           console.log('[useMeeting] New screen video track ended');
           screenStreamRef.current = null;
+          setScreenStream(null);
           cleanupScreenShare();
         };
       } catch (err) {
@@ -1038,29 +1134,86 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
     onClassEnded?.();
   }, [classId, teardown, onClassEnded]);
 
-  // ── Network quality polling ────────────────────────────────────────────────
+  // ── Network quality & low-bandwidth auto-adaptation polling ───────────────
   const startNetworkPolling = useCallback(() => {
+    let wasLowBandwidth = false;
+
     networkPollRef.current = setInterval(async () => {
-      if (!sendTransportRef.current) return;
+      if (!sendTransportRef.current && !recvTransportRef.current) return;
       try {
-        // Check navigator.connection for low-bandwidth detection
+        let rtt = 0;
+        let packetLoss = 0;
+        let isUnstable = false;
+
+        // 1. Inspect WebRTC transport stats
+        const recvTransport = recvTransportRef.current;
+        if (recvTransport) {
+          const stats = await recvTransport.getStats().catch(() => null);
+          if (stats) {
+            stats.forEach(report => {
+              if (report.type === 'candidate-pair' && report.state === 'succeeded') {
+                rtt = (report.currentRoundTripTime || 0) * 1000; // in ms
+              }
+              if (report.type === 'inbound-rtp' && report.kind === 'audio') {
+                const lost = report.packetsLost || 0;
+                const recvd = report.packetsReceived || 1;
+                packetLoss = (lost / (lost + recvd)) * 100;
+              }
+            });
+          }
+        }
+
+        // 2. Check navigator.connection fallback
         const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
-        if (conn && conn.downlink < 1) {
+        const downlink = conn ? conn.downlink : 5;
+
+        // Unstable connection criteria: RTT > 350ms OR packet loss > 6% OR downlink < 1.5 Mbps
+        if (rtt > 350 || packetLoss > 6 || downlink < 1.5) {
+          isUnstable = true;
+        }
+
+        if (isUnstable) {
           store.setLowBandwidth(true);
-          store.setNetworkQuality(1);
-          // Force all consumers to spatialLayer 0
+          store.setNetworkQuality(rtt > 600 ? 1 : 2);
+
+          if (!wasLowBandwidth) {
+            wasLowBandwidth = true;
+            toast('Network volatile: Pausing camera video to protect Audio & Screen Share', {
+              icon: '📡',
+              duration: 5000,
+            });
+          }
+
+          // Force-pause non-essential remote camera consumers to save bandwidth for Audio & Screen Share
           for (const [producerId, consumer] of Object.entries(localConsumersRef.current)) {
-            if (consumer.kind === 'video' && consumer.type === 'simulcast') {
-              await socketMeeting.setPreferredLayers(consumer.id, 0, 1).catch(() => {});
+            if (consumer.kind === 'video' && consumer.appData?.source !== 'screen' && !consumer.paused) {
+              await socketMeeting.pauseConsumer(consumer.id).catch(() => {});
             }
           }
         } else {
           store.setLowBandwidth(false);
-          const quality = conn ? Math.min(4, Math.ceil(conn.downlink / 2.5)) : 4;
+          const quality = conn ? Math.min(4, Math.ceil(downlink / 2)) : 4;
           store.setNetworkQuality(quality);
+
+          if (wasLowBandwidth) {
+            wasLowBandwidth = false;
+            toast('Network connection stabilized. Video restored.', {
+              icon: '📶',
+              duration: 3000,
+            });
+
+            // Automatically resume remote camera consumers
+            for (const [producerId, consumer] of Object.entries(localConsumersRef.current)) {
+              if (consumer.kind === 'video' && consumer.appData?.source !== 'screen' && consumer.paused) {
+                await socketMeeting.resumeConsumer(consumer.id).catch(() => {});
+              }
+            }
+          }
         }
-      } catch (_) {}
-    }, 5000);
+      } catch (err) {
+        console.warn('[NETWORK-POLL] Error polling network stats:', err.message);
+      }
+    }, 4000);
   }, [store]);
 
   // ── Socket event handlers ──────────────────────────────────────────────────
@@ -1228,7 +1381,7 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
 
       try {
         currentStore.setMicOn(false);
-        currentStore.setIsMutedByTeacher(false);
+        currentStore.setIsMutedByTeacher(true);
       } catch (err) {
         console.error('[CLIENT-FORCED-MUTE] Error updating store states:', err);
       }
@@ -1236,10 +1389,10 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
       try {
         if (muteAll) {
           console.log('[CLIENT-FORCED-MUTE] Showing mute-all toast');
-          toast('Host has muted all particapants. Mute and then unmute to speak', { icon: '🔇', duration: 5000 });
+          toast('Host has muted all particapants. Mute and then unmute to speak', { icon: '🔇', duration: 500 });
         } else {
           console.log('[CLIENT-FORCED-MUTE] Showing individual-mute toast');
-          toast('Your microphone was muted by the host', { icon: '🔇' });
+          toast('Your microphone was muted by the host', { icon: '🔇', duration: 500 });
         }
       } catch (err) {
         console.error('[CLIENT-FORCED-MUTE] Error displaying toast:', err);
@@ -1254,7 +1407,7 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
 
     socket.on('unmuteRequested', ({ requestedByName }) => {
       const name = requestedByName || 'The host';
-      toast(`${name} is asking you to unmute`, { duration: 10000, icon: '🎤' });
+      toast(`${name} is asking you to unmute`, { duration: 500, icon: '🎤' });
     });
 
     socket.on('recordingStateChanged', ({ isRecording, recordingId, startedAt }) => {
@@ -1298,12 +1451,24 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
     socket.on('connect', () => {
       store.setConnected(true);
       if (wasJoinedRef.current) {
-        console.log('[SOCKET] Reconnected! Triggering room rejoin...');
-        toast('Connection restored! Rejoining...', { icon: '🔄' });
-        setRejoinKey(k => k + 1);
+        console.log('[SOCKET] Reconnected! Attempting session resumption...');
+        // Attempt to rejoin the room with resumption
+        socket.emit('joinRoom', { classId }, (response) => {
+          if (response && response.resumed) {
+            console.log('[SOCKET] ✅ Session resumed successfully! Keeping WebRTC transports alive.');
+            toast.success('Connection restored! Session resumed.');
+            if (response.peers) {
+              store.setPeers((response.peers || []).filter((p) => p && p.userId));
+            }
+          } else {
+            console.warn('[SOCKET] ❌ Session resumption failed. Rebuilding meeting state...');
+            toast('Re-establishing connection...', { icon: '🔄' });
+            setRejoinKey(k => k + 1);
+          }
+        });
       }
     });
-  }, [user, store, consumeProducer, teardown, onClassEnded, setRejoinKey]);
+  }, [user, store, consumeProducer, teardown, onClassEnded, setRejoinKey, classId]);
 
   // ── Main effect — connect and join ─────────────────────────────────────────
   useEffect(() => {
@@ -1335,7 +1500,7 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
         if (joinResult.error) throw new Error(joinResult.error);
         if (!active) return;
 
-        const { rtpCapabilities, peers, existingProducers, isRecording, recordingId, startedAt, classStartedAt, classLanguage, is_english_class } = joinResult;
+        const { rtpCapabilities, peers, existingProducers, isRecording, recordingId, startedAt, classStartedAt, classLanguage } = joinResult;
 
         // 3. Load device
         const device = new Device();
@@ -1348,14 +1513,15 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
 
         // Update store
         store.setPeers((peers || []).filter((p) => p && p.userId));
+        if (store.isBackgroundBlurOn) {
+          socketMeeting.toggleBackgroundBlur(true).catch(() => {});
+        }
         store.setRecording(isRecording, recordingId, startedAt);
         store.setClassInfo({
           ...store.classInfo,
           started_at: classStartedAt || store.classInfo?.started_at,
           startedAt: classStartedAt || store.classInfo?.startedAt,
-          language: classLanguage || store.classInfo?.language || 'normal',
-          is_english_class: is_english_class || false,
-          isPresentationMode: is_english_class === true,
+          language: classLanguage || store.classInfo?.language || 'English',
         });
 
         // 5. Produce local tracks if teacher/moderator
@@ -1448,8 +1614,25 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
     endClass,
 
     // Socket actions
-    raiseHand: () => socketMeeting.raiseHand(),
-    lowerHand: (userId) => socketMeeting.lowerHand(userId),
+    raiseHand: () => {
+      const user = useAuthStore.getState().user;
+      if (user?.id) {
+        const queue = store.handQueue || [];
+        if (!queue.some(h => String(h.userId) === String(user.id))) {
+          store.setHandQueue([...queue, { userId: user.id, name: user.name, role: user.role, raisedAt: new Date().toISOString() }]);
+        }
+      }
+      socketMeeting.raiseHand();
+    },
+    lowerHand: (targetUserId) => {
+      const user = useAuthStore.getState().user;
+      const targetId = targetUserId || user?.id;
+      if (targetId) {
+        const queue = store.handQueue || [];
+        store.setHandQueue(queue.filter(h => String(h.userId) !== String(targetId)));
+      }
+      socketMeeting.lowerHand(targetUserId);
+    },
     muteParticipant: (userId) => socketMeeting.muteParticipant(userId),
     muteAllStudents: () => socketMeeting.muteAllStudents(),
     requestUnmute: (userId) => socketMeeting.requestUnmute(userId),
@@ -1468,6 +1651,7 @@ export function useMeeting(classId, onClassEnded, isModerator = false, classInfo
     originalStreamRef,
     screenStreamRef,
     cameraStream,
+    screenStream,
   };
 }
 

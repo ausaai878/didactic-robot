@@ -2180,6 +2180,7 @@ router.post('/units/force-complete', auth, authorize('admin'), async (req, res) 
       FROM live_classes lc
       JOIN batch_students bs ON bs.batch_id = lc.batch_id AND bs.status = 'active'
       WHERE lc.status = 'completed'
+        AND (lc.started_at IS NOT NULL OR lc.teacher_joined_at IS NOT NULL)
         AND lc.batch_id IS NOT NULL
         AND NOT EXISTS (
           SELECT 1 FROM class_unit_consumption cuc

@@ -90,7 +90,7 @@ export default function BatchChatPage() {
                 You are restricted from this batch chat, or Contact Us for Help.
               </p>
               <Button 
-                onClick={() => window.open('https://wa.me/918595623713?text=' + encodeURIComponent(`Hi, I need help with my restricted batch chat for: ${batch.name}`), '_blank')}
+                onClick={() => window.open('https://wa.me/917650907755?text=' + encodeURIComponent(`Hi, I need help with my restricted batch chat for: ${batch.name}`), '_blank')}
                 className="bg-red-600 hover:bg-red-700"
               >
                 Contact Us for Help

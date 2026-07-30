@@ -17,40 +17,7 @@
  *   sweepOrphanedRooms()
  */
 
-// Handle missing mediasoup gracefully for Railway deployment
-let mediasoup;
-let mediasoupAvailable = false;
-
-try {
-  mediasoup = require('mediasoup');
-  mediasoupAvailable = true;
-  console.log('✅ MediaSoup module loaded successfully');
-} catch (error) {
-  console.warn('⚠️  MediaSoup not available - video conferencing disabled');
-  console.warn('   This is expected on Railway deployment');
-  // Export stub functions
-  module.exports = {
-    init: async () => { console.warn('MediaSoup not available'); },
-    createRoom: async () => { throw new Error('Video conferencing not available'); },
-    closeRoom: async () => {},
-    getRouterRtpCapabilities: async () => { throw new Error('Video conferencing not available'); },
-    createWebRtcTransport: async () => { throw new Error('Video conferencing not available'); },
-    connectTransport: async () => { throw new Error('Video conferencing not available'); },
-    produce: async () => { throw new Error('Video conferencing not available'); },
-    consume: async () => { throw new Error('Video conferencing not available'); },
-    pauseProducer: async () => {},
-    resumeProducer: async () => {},
-    closeProducer: async () => {},
-    pauseConsumer: async () => {},
-    resumeConsumer: async () => {},
-    setPreferredLayers: async () => {},
-    getActiveSpeakerObserver: async () => null,
-    createPlainTransportForRecorder: async () => { throw new Error('Recording not available'); },
-    sweepOrphanedRooms: async () => {},
-  };
-  return;
-}
-
+const mediasoup = require('mediasoup');
 const config = require('../config/mediasoup.config');
 const state = require('./meetingState');
 const pool = require('../config/database');
@@ -84,13 +51,12 @@ async function init() {
   // Validate required MEDIASOUP_ANNOUNCED_IP
   const announcedIp = process.env.MEDIASOUP_ANNOUNCED_IP;
   if (!announcedIp) {
-    console.warn('⚠️  WARNING: MEDIASOUP_ANNOUNCED_IP is not set.');
-    console.warn('   Video conferencing will NOT work behind Docker NAT without it.');
-    console.warn('   Set MEDIASOUP_ANNOUNCED_IP=<your-public-vps-ip> in .env');
-    // Don't exit — allow server to start, meetings will fail gracefully
-  } else {
-    console.log(`✅ mediasoup announced IP: ${announcedIp}`);
+    console.error('❌ CRITICAL: MEDIASOUP_ANNOUNCED_IP is not set.');
+    console.error('   This is REQUIRED behind Docker NAT to advertise the public VPS IP for ICE.');
+    console.error('   Set MEDIASOUP_ANNOUNCED_IP=<your-public-ip> in .env or docker-compose.');
+    process.exit(1);
   }
+  console.log(`✅ mediasoup announced IP: ${announcedIp}`);
 
   const { count, rtcMinPort, rtcMaxPort, logLevel, logTags } = config.worker;
   console.log(`🚀 Starting ${count} mediasoup worker(s) (ports ${rtcMinPort}–${rtcMaxPort})...`);
@@ -105,8 +71,18 @@ async function init() {
 
     worker.on('died', (error) => {
       console.error(`❌ mediasoup worker #${i} (pid ${worker.pid}) died:`, error);
-      console.error('   This is fatal — Docker/supervisor will restart the process.');
-      process.exit(1);
+      // P-2: Automatic worker failover and respawn
+      const idx = workers.indexOf(worker);
+      if (idx !== -1) workers.splice(idx, 1);
+      workerRouterCount.delete(worker.pid);
+      
+      mediasoup.createWorker({ rtcMinPort, rtcMaxPort, logLevel, logTags })
+        .then(newWorker => {
+          workers.push(newWorker);
+          workerRouterCount.set(newWorker.pid, 0);
+          console.log(`✅ Responded replacement mediasoup worker pid=${newWorker.pid}`);
+        })
+        .catch(err => console.error('Failed to respawn mediasoup worker:', err));
     });
 
     workers.push(worker);

@@ -267,6 +267,19 @@ exports.verifyBatchPayment = async (req, res) => {
     
     console.log(`✅ Payment recorded successfully for user ${user_id} batch ${batch_id}, amount ₹${paidAmount}`);
     
+    // Send payment success notification to student
+    try {
+      const { createNotification } = require('../utils/notifications');
+      await createNotification({
+        userId: user_id,
+        title: 'Payment Received',
+        message: `Your payment of ₹${paidAmount.toLocaleString('en-IN')} for batch "${batch.name}" has been confirmed. ${result.batch_student?.granted_units || 0} class credits unlocked.`,
+        type: 'payment',
+      });
+    } catch (notifErr) {
+      console.warn('⚠️  Payment notification failed (non-fatal):', notifErr.message);
+    }
+
     res.json({
       success: true,
       message: 'Payment verified successfully',

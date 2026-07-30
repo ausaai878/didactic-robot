@@ -115,7 +115,7 @@ function AssignmentsPageRouter() {
 function App() {
   return (
     <BrowserRouter>
-      <Toaster position="top-right" />
+      <Toaster position="top-right" toastOptions={{ duration: 500 }} />
       {/* Suspense wraps all lazy routes — shows PageLoader while chunk downloads */}
       <Suspense fallback={<PageLoader />}>
         <Routes>

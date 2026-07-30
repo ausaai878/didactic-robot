@@ -10,8 +10,8 @@ export default function Navbar() {
       <nav className="fixed top-3 sm:top-4 md:top-6 left-0 right-0 z-50 flex justify-between items-center w-[95%] sm:w-[92%] md:w-[95%] mx-auto bg-white/98 backdrop-blur-md rounded-full px-4 sm:px-6 md:px-8 py-2 sm:py-2.5 md:py-3 shadow-xl shadow-black/10 border border-gray-200/50">
         <Link to="/" className="flex items-center">
           <img 
-            src="/logo_horizontal.png" 
-            alt="EduSuite OS" 
+            src="/logo.png" 
+            alt="QueenAxe" 
             className="h-8 sm:h-10 md:h-12 w-auto object-contain"
           />
         </Link>
@@ -74,8 +74,8 @@ export default function Navbar() {
               {/* Logo */}
               <div className="flex justify-center mb-8">
                 <img 
-                  src="/logo_horizontal.png" 
-                  alt="EduSuite OS" 
+                  src="/logo.png" 
+                  alt="QueenAxe" 
                   className="h-16 w-auto object-contain"
                 />
               </div>

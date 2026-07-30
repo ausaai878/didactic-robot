@@ -229,17 +229,64 @@ function mountMeetingNamespace(io) {
           );
         }
         if (room) {
-          room.language = cls.language || 'normal';
-          room.isPresentationMode = cls.is_english_class === true;
+          room.language = cls.is_english_class ? 'english' : (cls.language || 'normal');
         }
 
-        // Remove stale peer for same user (reconnect case)
+        // Check if there is an existing peer (reconnect/session resumption case)
         const existingPeer = state.getPeer(classId, user.id);
         if (existingPeer) {
-          console.log(`[SOCKET] cleaning up stale peer ${user.id} in class-${classId} on join`);
-          _cleanupPeer(classId, user.id);
-          // Emit peerLeft to let other clients clean up their old consumers immediately
-          socket.to(`meeting-${classId}`).emit('peerLeft', { userId: user.id });
+          console.log(`[SOCKET] Resuming existing peer session for user ${user.id} in room class-${classId}`);
+          
+          // Update socket ID to the new socket connection
+          existingPeer.socketId = socket.id;
+          
+          // Join new socket to the room
+          socket.join(`meeting-${classId}`);
+          
+          // Re-broadcast presence if teacher
+          if (isTeacherOrAdmin(user.role)) {
+            meetingNs.to(`meeting-${classId}`).emit('teacherPresenceChanged', { isPresent: true });
+          }
+
+          // Let others know we're back (reconnected), but don't close old producers
+          socket.to(`meeting-${classId}`).emit('peerJoined', {
+            userId: user.id, name: user.name, role: user.role,
+            mediaState: { 
+              mic: existingPeer.mic || false, 
+              cam: existingPeer.cam || false, 
+              screen: existingPeer.screen || false 
+            },
+          });
+          
+          const peers = state.getPeerList(classId);
+          const existingProducers = state.getAllProducersInRoom(classId)
+            .filter(p => String(p.userId) !== String(user.id));
+            
+          let currentRecordingState = { isRecording: false, recordingId: null, startedAt: null };
+          try {
+            const isRecActive = recordingSvc.isRecording(classId);
+            if (isRecActive) {
+              currentRecordingState = { 
+                isRecording: true, 
+                recordingId: recordingSvc.getRecordingId(classId),
+                startedAt: recordingSvc.getRecordingStartedAt(classId)
+              };
+            }
+          } catch (_) {}
+
+          ack({
+            resumed: true,
+            rtpCapabilities: mediasoupSvc.getRouterRtpCapabilities(classId),
+            peers: peers.filter(p => p.userId !== String(user.id)),
+            existingProducers,
+            inWaitingRoom: false,
+            isRecording: currentRecordingState.isRecording,
+            recordingId: currentRecordingState.recordingId,
+            startedAt: currentRecordingState.startedAt,
+            classStartedAt: cls.started_at,
+            classLanguage: cls.is_english_class ? 'english' : (cls.language || 'normal'),
+          });
+          return;
         }
 
         // Add peer
@@ -352,8 +399,7 @@ function mountMeetingNamespace(io) {
           recordingId: currentRecordingState.recordingId,
           startedAt: currentRecordingState.startedAt,
           classStartedAt: cls.started_at,
-          classLanguage: cls.language || 'normal',
-          is_english_class: cls.is_english_class || false,
+          classLanguage: cls.is_english_class ? 'english' : (cls.language || 'normal'),
         });
 
         // Flag to prevent duplicate auto-recording
@@ -382,40 +428,65 @@ function mountMeetingNamespace(io) {
 
         room.messages = room.messages || [];
 
-        const msg = {
-          id: `meet-msg-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
+        // Always resolve batchId accurately from room or DB
+        let batchId = room.batchId || room.classInfo?.batch_id;
+        if (!batchId) {
+          try {
+            const clsRes = await pool.query('SELECT batch_id FROM live_classes WHERE id = $1', [classId]);
+            if (clsRes.rows[0]?.batch_id) {
+              batchId = clsRes.rows[0].batch_id;
+              room.batchId = batchId;
+            }
+          } catch (_) {}
+        }
+
+        const msgData = {
+          batch_id: batchId ? parseInt(batchId) : null,
           user_id: user.id,
           user_name: user.name,
           user_role: user.role,
-          message,
-          created_at: new Date().toISOString()
+          message: typeof message === 'string' ? message.trim() : (message?.message || ''),
+          created_at: new Date().toISOString(),
+          is_deleted: false
         };
 
-        room.messages.push(msg);
+        // Save to persistent SSD chatStorage
+        let savedMsg = msgData;
+        if (batchId) {
+          try {
+            const chatStorage = require('../utils/chatStorage');
+            savedMsg = chatStorage.addMessage(batchId, msgData);
+          } catch (e) {
+            console.warn('[MEETING-SOCKET] chatStorage save error:', e.message);
+          }
+        }
 
-        const isPresentationMode = room.isPresentationMode === true;
+        room.messages.push(savedMsg);
 
-        if (isPresentationMode) {
+        const isEnglish = room.language?.toLowerCase() === 'english';
+
+        if (isEnglish) {
           const isSenderStudent = user.role === 'student';
           if (isSenderStudent) {
-            // Send to sender's own socket
-            socket.emit('newMeetingChatMessage', msg);
-            // Send to teachers/admins
+            socket.emit('newMeetingChatMessage', savedMsg);
             for (const [peerId, peer] of room.peers.entries()) {
               if (isTeacherOrAdmin(peer.role) && peer.socketId) {
-                meetingNs.to(peer.socketId).emit('newMeetingChatMessage', msg);
+                meetingNs.to(peer.socketId).emit('newMeetingChatMessage', savedMsg);
               }
             }
           } else {
-            // Sender is teacher/admin, broadcast to everyone
-            meetingNs.to(`meeting-${classId}`).emit('newMeetingChatMessage', msg);
+            meetingNs.to(`meeting-${classId}`).emit('newMeetingChatMessage', savedMsg);
           }
         } else {
-          // Normal class: broadcast to everyone
-          meetingNs.to(`meeting-${classId}`).emit('newMeetingChatMessage', msg);
+          meetingNs.to(`meeting-${classId}`).emit('newMeetingChatMessage', savedMsg);
         }
 
-        if (typeof ack === 'function') ack({ ok: true });
+        // CRITICAL: Also broadcast over root socket IO to `batch-${batchId}-standard` so normal Batch Chat page updates live!
+        if (batchId && io) {
+          io.to(`batch-${batchId}-standard`).emit('new-batch-message', { message: savedMsg });
+        }
+
+        if (typeof ack === 'function') ack({ ok: true, message: savedMsg });
       } catch (err) {
         if (typeof ack === 'function') ack({ error: err.message });
       }
@@ -428,22 +499,50 @@ function mountMeetingNamespace(io) {
         const room = state.getRoom(classId);
         if (!room) throw new Error('Room not found');
 
-        room.messages = room.messages || [];
+        let batchId = room.batchId || room.classInfo?.batch_id;
+        if (!batchId) {
+          try {
+            const clsRes = await pool.query('SELECT batch_id FROM live_classes WHERE id = $1', [classId]);
+            if (clsRes.rows[0]?.batch_id) {
+              batchId = clsRes.rows[0].batch_id;
+              room.batchId = batchId;
+            }
+          } catch (_) {}
+        }
 
-        const isPresentationMode = room.isPresentationMode === true;
+        let persistentMessages = [];
+        if (batchId) {
+          try {
+            const chatStorage = require('../utils/chatStorage');
+            persistentMessages = chatStorage.getMessagesWithinRetention(String(batchId), null, 16);
+          } catch (e) {
+            console.warn('[MEETING-SOCKET] chatStorage history load fallback error:', e.message);
+          }
+        }
 
-        if (isPresentationMode) {
+        const combined = [...persistentMessages, ...room.messages];
+        const uniqueMap = new Map();
+        for (const m of combined) {
+          if (m && m.id) uniqueMap.set(String(m.id), m);
+        }
+        const mergedMessages = Array.from(uniqueMap.values()).sort(
+          (a, b) => new Date(a.created_at) - new Date(b.created_at)
+        );
+
+        const isEnglish = room.language?.toLowerCase() === 'english';
+
+        if (isEnglish) {
           const isStudent = user.role === 'student';
           if (isStudent) {
-            const filtered = room.messages.filter(m =>
+            const filtered = mergedMessages.filter(m =>
               String(m.user_id) === String(user.id) || isTeacherOrAdmin(m.user_role)
             );
             if (typeof ack === 'function') ack({ messages: filtered });
           } else {
-            if (typeof ack === 'function') ack({ messages: room.messages });
+            if (typeof ack === 'function') ack({ messages: mergedMessages });
           }
         } else {
-          if (typeof ack === 'function') ack({ messages: room.messages });
+          if (typeof ack === 'function') ack({ messages: mergedMessages });
         }
       } catch (err) {
         if (typeof ack === 'function') ack({ error: err.message });
@@ -665,7 +764,7 @@ function mountMeetingNamespace(io) {
 
         const peer = state.getPeer(classId, targetUserId);
         if (peer) {
-          peer.hostMuted = false;
+          peer.hostMuted = true;
         }
 
         const targetSocketId = userSocketMap.get(String(targetUserId));
@@ -714,7 +813,7 @@ function mountMeetingNamespace(io) {
 
           const peerObj = state.getPeer(classId, peer.userId);
           if (peerObj) {
-            peerObj.hostMuted = false;
+            peerObj.hostMuted = true;
           }
           
           const targetSocketId = userSocketMap.get(String(peer.userId));
@@ -860,6 +959,19 @@ function mountMeetingNamespace(io) {
       }
     });
 
+    // ── toggleBackgroundBlur ──────────────────────────────────────────────────
+    socket.on('toggleBackgroundBlur', async ({ isBlurOn }, ack) => {
+      try {
+        const classId = _getClassIdForSocket(socket.id);
+        if (!classId) throw new Error('Not in a room');
+        state.updatePeerBlurState(classId, user.id, isBlurOn);
+        _broadcastPeerMediaState(meetingNs, classId, user.id);
+        ack({ ok: true });
+      } catch (err) {
+        ack({ error: err.message });
+      }
+    });
+
     // ── changeLayout ──────────────────────────────────────────────────────────
      socket.on('changeLayout', async ({ layout }, ack) => {
        try {
@@ -986,7 +1098,7 @@ function mountMeetingNamespace(io) {
           const classId = room.classId;
           const userRole = socket.user?.role;
 
-          console.log(`👤 [/meeting] user ${userId} disconnected from room-${classId}. Scheduling peer cleanup in 3 seconds...`);
+          console.log(`👤 [/meeting] user ${userId} disconnected from room-${classId}. Scheduling peer cleanup in 30 seconds...`);
 
           setTimeout(async () => {
             try {
@@ -995,14 +1107,14 @@ function mountMeetingNamespace(io) {
               if (currentSocketId) {
                 const activeSocket = meetingNs.sockets.get(currentSocketId);
                 if (activeSocket && activeSocket.connected) {
-                  console.log(`👤 [/meeting] user ${userId} reconnected (socket ${currentSocketId}) during 3s grace — canceling cleanup`);
+                  console.log(`👤 [/meeting] user ${userId} reconnected (socket ${currentSocketId}) during 30s grace — canceling cleanup`);
                   return;
                 }
               }
 
               // Check if the user has an active mobile share connection
               if (hasActiveMobileShare(io, classId, userId)) {
-                console.log(`👤 [/meeting] user ${userId} keeping peer session alive due to active mobile-share socket (after 3s grace)`);
+                console.log(`👤 [/meeting] user ${userId} keeping peer session alive due to active mobile-share socket (after 30s grace)`);
                 return;
               }
 
@@ -1013,7 +1125,7 @@ function mountMeetingNamespace(io) {
                 return;
               }
 
-              console.log(`👤 [/meeting] user ${userId} cleanup executed after 3s grace period`);
+              console.log(`👤 [/meeting] user ${userId} cleanup executed after 30s grace period`);
               _cleanupPeer(classId, userId);
               meetingNs.to(`meeting-${classId}`).emit('peerLeft', { userId });
               _triggerRecordingRestart(classId);
@@ -1041,7 +1153,7 @@ function mountMeetingNamespace(io) {
             } catch (err) {
               console.error('Error in delayed peer cleanup:', err.message);
             }
-          }, 3000);
+          }, 30000);
 
           break;
         }

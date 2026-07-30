@@ -39,8 +39,8 @@ function BatchPaymentModal({ batch, onClose, onSuccess }) {
     : monthlyPrice;
 
   // 3% platform fee info
+  const platformFeeNote = '3% platform fee is included — no extra charges.';
 
-  // Load Razorpay checkout SDK
   const loadRazorpay = () =>
     new Promise((resolve) => {
       if (window.Razorpay) return resolve(true);
@@ -65,7 +65,9 @@ function BatchPaymentModal({ batch, onClose, onSuccess }) {
     }
     setLoading(true);
     try {
-      // Step 1: Create Razorpay order on backend
+      const loaded = await loadRazorpay();
+      if (!loaded) { toast.error('Payment gateway failed to load. Check your connection.'); setLoading(false); return; }
+
       const { data: order } = await api.post('/payments/create-batch-order', {
         batch_id: batch.id,
         payment_type: paymentType,
@@ -78,30 +80,16 @@ function BatchPaymentModal({ batch, onClose, onSuccess }) {
         return;
       }
 
-      // Step 2: Load Razorpay SDK
-      const loaded = await loadRazorpay();
-      if (!loaded) {
-        toast.error('Payment gateway failed to load. Check your internet connection.');
-        setLoading(false);
-        return;
-      }
-
-      // Step 3: Open Razorpay checkout modal
       const options = {
         key: order.key_id,
-        amount: order.amount_paise,
-        currency: order.currency || 'INR',
-        name: 'EduSuite OS',
-        description: `${order.batch_name} — ${paymentType} payment`,
+        amount: order.amount,
+        currency: order.currency,
         order_id: order.order_id,
-        prefill: {
-          name: order.user_name || '',
-          email: order.user_email || '',
-          contact: order.user_phone || ''
-        },
-        theme: { color: '#6366f1' },
-        handler: async function (response) {
-          // Step 4: Verify payment on backend
+        name: 'QueenAxe Language LMS',
+        description: `${batch.language} ${batch.level} — ${batch.name}`,
+        prefill: { name: user.name, email: user.email, contact: user.phone || '' },
+        theme: { color: '#4caf50' },
+        handler: async (response) => {
           try {
             await api.post('/payments/verify-batch', {
               razorpay_order_id: response.razorpay_order_id,
@@ -113,33 +101,25 @@ function BatchPaymentModal({ batch, onClose, onSuccess }) {
             });
             setTxId(response.razorpay_payment_id);
             setDone(true);
-            toast.success('Payment completed successfully!');
             onSuccess();
           } catch (err) {
             toast.error(err.response?.data?.error || 'Payment verification failed. Contact support.');
-          } finally {
-            setLoading(false);
           }
         },
         modal: {
-          ondismiss: function () {
-            toast.error('Payment cancelled.');
-            setLoading(false);
-          }
-        }
+          ondismiss: () => setLoading(false),
+          escape: true,
+        },
       };
 
       const rzp = new window.Razorpay(options);
-      rzp.on('payment.failed', function (response) {
-        toast.error(response.error.description || 'Payment failed. Please try again.');
+      rzp.on('payment.failed', (resp) => {
+        toast.error(resp.error?.description || 'Payment failed. Please try again.');
         setLoading(false);
       });
       rzp.open();
-
     } catch (err) {
-      const errorMsg = err.response?.data?.error || err.response?.data?.details || 'Failed to initiate payment. Try again.';
-      console.error('Payment error:', err.response?.data || err.message);
-      toast.error(errorMsg);
+      toast.error(err.response?.data?.error || 'Failed to initiate payment. Try again.');
       setLoading(false);
     }
   };
@@ -530,10 +510,10 @@ export default function CoursesPage() {
                   ℹ️ Info
                 </button>
               )}
-              {(!batch.is_demo_batch && !batch.name?.toLowerCase().includes('demo') && batch.access_status === 'locked' && batch.status !== 'completed') || batch.is_active === false ? (
+              {batch.is_active === false ? (
                 <span
                   className="px-3 py-2 text-xs bg-gray-100 text-gray-400 rounded-lg font-bold cursor-not-allowed flex items-center gap-1"
-                  title={batch.access_status === 'locked' ? 'Chat unavailable — batch on hold' : 'Chat unavailable — batch inactive'}
+                  title="Chat unavailable — batch inactive"
                 >
                   💬 Chat
                 </span>

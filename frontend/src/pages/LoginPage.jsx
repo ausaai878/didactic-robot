@@ -18,10 +18,10 @@ export default function LoginPage() {
   
   const getDeviceDetails = () => {
     // Generate web fallback UUID first as fallback in case native bridge fails
-    let fallbackId = localStorage.getItem('edusuiteos_device_id');
+    let fallbackId = localStorage.getItem('queenaxe_device_id');
     if (!fallbackId) {
       fallbackId = 'web_' + Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15);
-      localStorage.setItem('edusuiteos_device_id', fallbackId);
+      localStorage.setItem('queenaxe_device_id', fallbackId);
     }
 
     if (typeof window !== 'undefined' && window.AndroidBridge) {
@@ -88,7 +88,7 @@ export default function LoginPage() {
   };
 
   if (ipBlocked) {
-    const whatsappUrl = `https://wa.me/918595623713?text=${encodeURIComponent(
+    const whatsappUrl = `https://wa.me/917650907755?text=${encodeURIComponent(
       `Hi, I have an issue in logging in to my account. Email: ${blockedEmail}`
     )}`;
 
@@ -98,8 +98,8 @@ export default function LoginPage() {
           <div className="text-center mb-8">
             <Link to="/" className="inline-block">
               <img 
-                src="/logo_horizontal.png" 
-                alt="EduSuite OS" 
+                src="/logo.png" 
+                alt="QueenAxe" 
                 className="h-20 sm:h-24 w-auto object-contain mx-auto"
               />
             </Link>
@@ -158,8 +158,8 @@ export default function LoginPage() {
         <div className="text-center mb-8">
           <Link to="/" className="inline-block">
             <img 
-              src="/logo_horizontal.png" 
-              alt="EduSuite OS" 
+              src="/logo.png" 
+              alt="QueenAxe" 
               className="h-20 sm:h-24 w-auto object-contain mx-auto"
             />
           </Link>
@@ -202,13 +202,13 @@ export default function LoginPage() {
         {/* Note for new users */}
         <div className="mt-5 p-4 bg-blue-50 border border-blue-100 rounded-xl text-center text-sm text-gray-700">
           <p>
-            Don't have an account at EduSuite OS?{' '}
+            Don't have an account at QueenAxe?{' '}
             <a href="/" className="text-primary font-bold hover:underline">
               Fill out the Demo Form
             </a>
             {' '}or contact us on{' '}
             <a
-              href="https://wa.me/918595623713?text=Hi! I'm interested in learning a language at EduSuite OS."
+              href="https://wa.me/917650907755?text=Hi! I'm interested in learning a language at QueenAxe."
               target="_blank"
               rel="noopener noreferrer"
               className="text-green-600 font-bold hover:underline"

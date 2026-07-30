@@ -253,7 +253,7 @@ export default function LiveClassPage() {
                         <div className="px-3 py-2 text-xs text-center font-bold text-red-700 bg-red-50 rounded-lg border border-red-200">
                           🚫 Restricted Access
                         </div>
-                        <button onClick={() => window.open('https://wa.me/918595623713?text=' + encodeURIComponent(`Hi, I need help with restricted access to live classes in batch: ${classItem.batch_name}`), '_blank')}
+                        <button onClick={() => window.open('https://wa.me/917650907755?text=' + encodeURIComponent(`Hi, I need help with restricted access to live classes in batch: ${classItem.batch_name}`), '_blank')}
                           className="w-full px-3 py-2 text-xs font-bold text-white bg-red-600 hover:bg-red-700 rounded-lg transition-colors">
                           📞 Contact Us for Help
                         </button>
@@ -263,7 +263,7 @@ export default function LiveClassPage() {
                         <div className="px-3 py-2 text-xs text-center font-bold text-amber-700 bg-amber-50 rounded-lg border border-amber-200">
                           ⏸ Batch on hold — credits exhausted
                         </div>
-                        <button onClick={() => window.open('https://wa.me/918595623713?text=' + encodeURIComponent(`Hi, I need help with my batch on hold: ${classItem.batch_name}. I want to unlock live classes.`), '_blank')}
+                        <button onClick={() => window.open('https://wa.me/917650907755?text=' + encodeURIComponent(`Hi, I need help with my batch on hold: ${classItem.batch_name}. I want to unlock live classes.`), '_blank')}
                           className="w-full px-3 py-2 text-xs font-bold text-white bg-green-600 hover:bg-green-700 rounded-lg transition-colors">
                           💳 Contact Admin to Unlock
                         </button>
@@ -328,7 +328,7 @@ export default function LiveClassPage() {
                           <div className="px-3 py-2 text-xs text-center font-bold text-red-700 bg-red-50 rounded-lg border border-red-200">
                             🚫 Restricted Access
                           </div>
-                          <button onClick={() => window.open('https://wa.me/918595623713?text=' + encodeURIComponent(`Hi, I need help with restricted access to live classes in batch: ${classItem.batch_name}`), '_blank')}
+                          <button onClick={() => window.open('https://wa.me/917650907755?text=' + encodeURIComponent(`Hi, I need help with restricted access to live classes in batch: ${classItem.batch_name}`), '_blank')}
                             className="w-full px-3 py-2 text-xs font-bold text-white bg-red-600 hover:bg-red-700 rounded-lg transition-colors">
                             📞 Contact Us for Help
                           </button>
@@ -338,7 +338,7 @@ export default function LiveClassPage() {
                           <div className="px-3 py-2 text-xs text-center font-bold text-amber-700 bg-amber-50 rounded-lg border border-amber-200">
                             ⏸ Batch on hold — credits exhausted
                           </div>
-                          <button onClick={() => window.open('https://wa.me/918595623713?text=' + encodeURIComponent(`Hi, I need help with my batch on hold: ${classItem.batch_name}. I want to unlock live classes.`), '_blank')}
+                          <button onClick={() => window.open('https://wa.me/917650907755?text=' + encodeURIComponent(`Hi, I need help with my batch on hold: ${classItem.batch_name}. I want to unlock live classes.`), '_blank')}
                             className="w-full px-3 py-2 text-xs font-bold text-white bg-green-600 hover:bg-green-700 rounded-lg transition-colors">
                             💳 Contact Admin to Unlock
                           </button>

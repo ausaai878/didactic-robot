@@ -328,7 +328,7 @@ function MeetingRoomInner({
     }
   }, [isPiPActive, enterPiP, exitPiP]);
 
-  const { isActive: blurActive, toggle: toggleBlur, blurredStream } = useBackgroundBlur(
+  const { blurredStream } = useBackgroundBlur(
     meeting.cameraStream,
     meeting.localProducersRef
   );
@@ -539,34 +539,24 @@ function MeetingRoomInner({
     }
   }, [store.isCamOn]);
 
-  const blurToggleGuardRef = useRef(false);
+  const isCameraHardwareOn = !!meeting.cameraStream;
+
   useEffect(() => {
-    if (blurToggleGuardRef.current) return;
-
-    const isCameraHardwareOn = !!meeting.cameraStream;
-
     // Auto-enable camera if background blur is toggled ON while camera hardware is OFF
     if (store.isBackgroundBlurOn && !isCameraHardwareOn) {
       meeting.startCamera().catch((err) => {
         console.error('[MeetingRoom] startCamera auto-trigger failed:', err);
       });
-      return;
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [store.isBackgroundBlurOn, isCameraHardwareOn, meeting.startCamera]);
 
-    if (store.isBackgroundBlurOn !== blurActive) {
-      blurToggleGuardRef.current = true;
-      toggleBlur().finally(() => {
-        blurToggleGuardRef.current = false;
-      });
-    }
-  }, [store.isBackgroundBlurOn, blurActive, toggleBlur, meeting]);
-
-  const localVideoTrack = blurActive && blurredStream
+  const localVideoTrack = store.isBackgroundBlurOn && blurredStream
     ? blurredStream.getVideoTracks()?.[0] || null
     : meeting.cameraStream?.getVideoTracks()?.[0] || null;
 
   const localScreenTrack =
-    meeting.screenStreamRef?.current?.getVideoTracks()?.[0] || null;
+    meeting.screenStream?.getVideoTracks()?.[0] || null;
 
   useEffect(() => {
     const handleVisibility = () => {
@@ -774,7 +764,7 @@ function MeetingRoomInner({
             data-testid="batch-chat-panel"
             style={{ display: store.isChatOpen ? 'flex' : 'none' }}
           >
-            <BatchChatOverlay batchId={batchId} />
+            <BatchChatOverlay batchId={batchId || propClassInfo?.batch_id || store.classInfo?.batch_id} />
           </div>
 
 

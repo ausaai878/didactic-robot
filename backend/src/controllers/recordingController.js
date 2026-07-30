@@ -428,6 +428,7 @@ async function runRecordingCleanup() {
     // Delete VPS file — try absolute file_path first, then basename fallback
     const filesToTry = [
       rec.file_path,
+      rec.file_path ? path.join(RECORDINGS_DIR, path.basename(rec.file_path)) : null,
       rec.file_name ? path.join(RECORDINGS_DIR, rec.file_name) : null,
     ].filter(Boolean);
 
@@ -466,6 +467,7 @@ async function runRecordingCleanup() {
   for (const rec of quotaQuery.rows) {
     const filesToTry = [
       rec.file_path,
+      rec.file_path ? path.join(RECORDINGS_DIR, path.basename(rec.file_path)) : null,
       rec.file_name ? path.join(RECORDINGS_DIR, rec.file_name) : null,
     ].filter(Boolean);
 
@@ -481,6 +483,28 @@ async function runRecordingCleanup() {
   }
 
   if (quotaDeleted > 0) console.log(`🗑️  Recording cleanup: deleted ${quotaDeleted} recording(s) to enforce 2-per-batch quota`);
+
+  // 3. Clean up residual temp/part files older than 24 hours in parts and parts-tmp
+  const partsTmpDir = path.join(RECORDINGS_DIR, 'parts-tmp');
+  const partsDir = path.join(RECORDINGS_DIR, 'parts');
+  const cutoffTime = Date.now() - 24 * 60 * 60 * 1000;
+
+  for (const dir of [partsTmpDir, partsDir]) {
+    if (fs.existsSync(dir)) {
+      try {
+        const files = fs.readdirSync(dir);
+        for (const file of files) {
+          const fp = path.join(dir, file);
+          const stat = fs.statSync(fp);
+          if (stat.mtimeMs < cutoffTime) {
+            try { fs.unlinkSync(fp); } catch (_) {}
+          }
+        }
+      } catch (err) {
+        console.error(`Failed to clean residual parts in ${dir}:`, err.message);
+      }
+    }
+  }
 
   return { deleted: deleted + quotaDeleted };
 }

@@ -16,8 +16,13 @@ const MaterialCard = ({ material, onDelete }) => {
     if (material.external_url) {
       window.open(material.external_url, '_blank');
     } else if (material.file_url) {
-      const base = (import.meta.env.VITE_API_URL || 'http://localhost:3000/api').replace(/\/api\/?$/, '');
-      window.open(`${base}${material.file_url}`, '_blank');
+      const base = (import.meta.env.VITE_API_URL || 'https://web.queenaxe.com/api').replace(/\/api\/?$/, '');
+      const fullUrl = `${base}${material.file_url}`;
+      if (typeof window !== 'undefined' && window.AndroidBridge?.downloadFile) {
+        window.AndroidBridge.downloadFile(fullUrl, material.file_name || null);
+      } else {
+        window.open(fullUrl, '_blank');
+      }
     }
   };
 

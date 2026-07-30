@@ -1,22 +1,10 @@
 import api from './api';
 
-// Load Cashfree SDK script
-export const loadCashfreeScript = () => {
+// Load Razorpay script
+export const loadRazorpayScript = () => {
   return new Promise((resolve) => {
-    if (window.Cashfree) {
-      resolve(true);
-      return;
-    }
-    
-    const existing = document.getElementById('cashfree-sdk');
-    if (existing) {
-      existing.onload = () => resolve(true);
-      return;
-    }
-    
     const script = document.createElement('script');
-    script.id = 'cashfree-sdk';
-    script.src = 'https://sdk.cashfree.com/js/v3/cashfree.js';
+    script.src = 'https://checkout.razorpay.com/v1/checkout.js';
     script.onload = () => resolve(true);
     script.onerror = () => resolve(false);
     document.body.appendChild(script);
@@ -30,76 +18,126 @@ export const createPaymentOrder = async (enrollmentId, amount) => {
       enrollment_id: enrollmentId,
       amount: amount,
       currency: 'INR',
-      receipt_data: { enrollment_id: enrollmentId }
     });
     return response.data;
   } catch (error) {
-    console.error('Error creating payment order:', error);
+    console.error('Create order error:', error);
     throw error;
   }
 };
 
-// Initialize Cashfree payment
+// Verify payment
+export const verifyPayment = async (paymentData) => {
+  try {
+    const response = await api.post('/payments/verify', paymentData);
+    return response.data;
+  } catch (error) {
+    console.error('Verify payment error:', error);
+    throw error;
+  }
+};
+
+// Initialize Razorpay payment
 export const initiatePayment = async (enrollmentId, amount, courseTitle, userDetails, onSuccess, onFailure) => {
   try {
-    // Load Cashfree SDK
-    const scriptLoaded = await loadCashfreeScript();
+    // Load Razorpay script
+    const scriptLoaded = await loadRazorpayScript();
     
     if (!scriptLoaded) {
-      throw new Error('Failed to load Cashfree SDK');
+      throw new Error('Failed to load Razorpay SDK');
     }
     
-    // Create payment order
+    // Create order
     const orderData = await createPaymentOrder(enrollmentId, amount);
     
-    // Initialize Cashfree
-    const cashfree = new window.Cashfree(orderData.payment_session_id);
-    
-    // Payment options
-    const paymentOptions = {
-      paymentSessionId: orderData.payment_session_id,
-      redirectTarget: "_modal",
+    // Razorpay options
+    const options = {
+      key: orderData.key_id,
+      amount: orderData.amount,
+      currency: orderData.currency,
+      order_id: orderData.order_id,
+      name: 'QueenAxe Language LMS',
+      description: `Payment for ${courseTitle}`,
+      prefill: {
+        name: userDetails.name,
+        email: userDetails.email,
+        contact: userDetails.phone || '',
+      },
+      notes: {
+        enrollment_id: enrollmentId,
+        course: courseTitle
+      },
+      theme: {
+        color: '#4caf50',
+      },
+      config: {
+        display: {
+          blocks: {
+            banks: {
+              name: 'All payment methods',
+              instruments: [
+                {
+                  method: 'upi'
+                },
+                {
+                  method: 'netbanking'
+                },
+                {
+                  method: 'wallet'
+                },
+                {
+                  method: 'card'
+                }
+              ]
+            }
+          },
+          sequence: ['block.banks'],
+          preferences: {
+            show_default_blocks: true
+          }
+        }
+      },
+      handler: async function (response) {
+        try {
+          // Verify payment on backend
+          const verificationData = {
+            razorpay_order_id: response.razorpay_order_id,
+            razorpay_payment_id: response.razorpay_payment_id,
+            razorpay_signature: response.razorpay_signature,
+            enrollment_id: enrollmentId,
+            amount: orderData.amount,
+          };
+          
+          const result = await verifyPayment(verificationData);
+          
+          if (result.success) {
+            onSuccess(result);
+          } else {
+            onFailure(new Error('Payment verification failed'));
+          }
+        } catch (error) {
+          onFailure(error);
+        }
+      },
+      modal: {
+        ondismiss: function () {
+          onFailure(new Error('Payment cancelled by user'));
+        },
+        escape: true,
+        backdropclose: false
+      },
     };
     
-    // Open payment modal
-    cashfree.redirect(paymentOptions).then((result) => {
-      if (result.error) {
-        console.error('Payment error:', result.error);
-        onFailure(new Error(result.error.message || 'Payment failed'));
-        return;
-      }
-      
-      if (result.redirect) {
-        console.log('Payment redirecting...');
-      }
-      
-      if (result.paymentDetails) {
-        // Verify payment on backend
-        const verificationData = {
-          order_id: orderData.order_id,
-          payment_id: result.paymentDetails.paymentId,
-          signature: result.paymentDetails.signature,
-          enrollment_id: enrollmentId,
-          amount: amount,
-        };
-        
-        api.post('/payments/verify', verificationData)
-          .then((response) => {
-            if (response.data.success) {
-              onSuccess(response.data);
-            } else {
-              onFailure(new Error('Payment verification failed'));
-            }
-          })
-          .catch((error) => {
-            console.error('Verification error:', error);
-            onFailure(error);
-          });
-      }
-    }).catch((error) => {
-      console.error('Cashfree error:', error);
-      onFailure(error);
+    // Open Razorpay checkout
+    const razorpay = new window.Razorpay(options);
+    
+    razorpay.on('payment.failed', function (response) {
+      console.error('Payment failed:', response.error);
+      const errorMsg = response.error.description || 'Payment failed. Please try again.';
+      onFailure(new Error(errorMsg));
     });
+    
+    razorpay.open();
   } catch (error) {
     onFailure(error);
   }

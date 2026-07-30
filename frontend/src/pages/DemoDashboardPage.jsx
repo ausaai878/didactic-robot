@@ -386,7 +386,7 @@ export default function DemoDashboardPage() {
                 Have questions about your demo or enrollment?
               </p>
               <button 
-                onClick={() => window.open('https://wa.me/918595623713?text=' + encodeURIComponent(`Hi, I'm a demo student (${user.name}) and I need help with my course.`), '_blank')}
+                onClick={() => window.open('https://wa.me/917650907755?text=' + encodeURIComponent(`Hi, I'm a demo student (${user.name}) and I need help with my course.`), '_blank')}
                 className="w-full py-2 px-4 bg-green-600 text-white rounded-xl text-sm font-bold hover:bg-green-700 transition-colors flex items-center justify-center gap-2 shadow-sm"
               >
                 <span>📞</span> Contact Support

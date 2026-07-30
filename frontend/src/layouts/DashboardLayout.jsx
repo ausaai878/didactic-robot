@@ -262,7 +262,7 @@ function Sidebar() {
         isMobileMenuOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
       }`}>
         <div className="px-8 mb-10">
-          <img src="/logo_horizontal.png" alt="EduSuite OS" className="h-16 w-full object-contain" />
+          <img src="/logo.png" alt="QueenAxe" className="h-16 w-full object-contain" />
         </div>
       
         <div className="px-4 mb-8">

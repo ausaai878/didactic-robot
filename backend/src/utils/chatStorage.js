@@ -83,18 +83,46 @@ function saveBatchChat(batchId, messages, type) {
 function addMessage(batchId, message, type) {
   const messages = getBatchChat(batchId, type);
   const newMessage = {
-    id: Date.now().toString(),
-    ...message,
-    created_at: new Date().toISOString()
+    id: message.id || `${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
+    created_at: message.created_at || new Date().toISOString(),
+    ...message
   };
-  messages.push(newMessage);
-  saveBatchChat(batchId, messages, type);
+  // Avoid duplicate ID insertions
+  if (!messages.some(m => String(m.id) === String(newMessage.id))) {
+    messages.push(newMessage);
+    saveBatchChat(batchId, messages, type);
+  }
   return newMessage;
+}
+
+function editMessage(batchId, messageId, newText, mentions = [], type = null) {
+  const messages = getBatchChat(batchId, type);
+  const msg = messages.find(m => String(m.id) === String(messageId));
+  if (msg) {
+    msg.message = newText;
+    msg.is_edited = true;
+    msg.edited_at = new Date().toISOString();
+    if (Array.isArray(mentions)) {
+      msg.mentions = mentions;
+    }
+    saveBatchChat(batchId, messages, type);
+    return msg;
+  }
+  return null;
+}
+
+function getMessagesWithinRetention(batchId, type = null, days = 16) {
+  const messages = getBatchChat(batchId, type);
+  const cutoffTime = Date.now() - (days * 24 * 60 * 60 * 1000);
+  return messages.filter(m => {
+    const ts = new Date(m.created_at).getTime();
+    return isNaN(ts) || ts >= cutoffTime;
+  });
 }
 
 function deleteMessage(batchId, messageId, type) {
   const messages = getBatchChat(batchId, type);
-  const index = messages.findIndex(m => m.id === messageId);
+  const index = messages.findIndex(m => String(m.id) === String(messageId));
   if (index !== -1) {
     messages.splice(index, 1);
     saveBatchChat(batchId, messages, type);
@@ -104,7 +132,7 @@ function deleteMessage(batchId, messageId, type) {
 }
 
 function getStats(batchId, type) {
-  const messages = getBatchChat(batchId, type);
+  const messages = getMessagesWithinRetention(batchId, type, 16);
   const totalMessages = messages.length;
   const activeUsers = [...new Set(messages.map(m => m.user_id))].length;
   const lastMessageAt = messages.length > 0 ? messages[messages.length - 1].created_at : null;
@@ -114,8 +142,10 @@ function getStats(batchId, type) {
 module.exports = {
   getChatFilePath,
   getBatchChat,
+  getMessagesWithinRetention,
   saveBatchChat,
   addMessage,
+  editMessage,
   deleteMessage,
   getStats
 };

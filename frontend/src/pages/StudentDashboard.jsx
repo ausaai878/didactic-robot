@@ -81,7 +81,7 @@ function CourseCard({ batch, unreadMap, markSeen }) {
         ) : null}
       </div>
       <div className="flex gap-2 w-full sm:w-auto">
-        {!isLocked && !isDeactivated && batch.is_active !== false ? (
+        {!isDeactivated && batch.is_active !== false ? (
           <button
             onClick={() => { markSeen(batch.id); navigate(`/dashboard/batches/${batch.id}/chat`); }}
             className="relative flex-1 sm:flex-none flex items-center gap-1.5 px-3 py-2 bg-blue-600 text-white rounded-xl text-xs font-bold hover:bg-blue-700 transition-colors shadow-sm"
@@ -98,7 +98,7 @@ function CourseCard({ batch, unreadMap, markSeen }) {
         ) : (
           <span
             className="flex-1 sm:flex-none flex items-center gap-1.5 px-3 py-2 bg-gray-100 text-gray-400 rounded-xl text-xs font-bold cursor-not-allowed"
-            title={isDeactivated ? 'Chat unavailable — restricted' : isLocked ? 'Chat unavailable — batch on hold' : 'Chat unavailable — batch inactive'}
+            title={isDeactivated ? 'Chat unavailable — restricted' : 'Chat unavailable — batch inactive'}
           >
             <span>💬</span>
             <span className="hidden sm:inline">Chat</span>
@@ -106,7 +106,7 @@ function CourseCard({ batch, unreadMap, markSeen }) {
         )}
         {isDeactivated ? (
           <button
-            onClick={() => window.open('https://wa.me/918595623713?text=' + encodeURIComponent(`Hi, I need help with my restricted batch: ${batch.name}`), '_blank')}
+            onClick={() => window.open('https://wa.me/917650907755?text=' + encodeURIComponent(`Hi, I need help with my restricted batch: ${batch.name}`), '_blank')}
             className="flex-1 sm:flex-none flex items-center gap-1.5 px-3 py-2 bg-gray-600 text-white rounded-xl text-xs font-bold hover:bg-gray-700 transition-colors"
             title="Contact Us on WhatsApp"
           >
@@ -115,7 +115,7 @@ function CourseCard({ batch, unreadMap, markSeen }) {
           </button>
         ) : isLocked ? (
           <button
-            onClick={() => window.open('https://wa.me/918595623713?text=' + encodeURIComponent(`Hi, I need help with my batch on hold: ${batch.name}. My credits are exhausted.`), '_blank')}
+            onClick={() => window.open('https://wa.me/917650907755?text=' + encodeURIComponent(`Hi, I need help with my batch on hold: ${batch.name}. My credits are exhausted.`), '_blank')}
             className="flex-1 sm:flex-none flex items-center gap-1.5 px-3 py-2 bg-green-600 text-white rounded-xl text-xs font-bold hover:bg-green-700 transition-colors"
             title="Contact Admin on WhatsApp to replenish credits and unlock batch"
           >
@@ -150,8 +150,7 @@ function NotificationPanel() {
     const interval = setInterval(fetchNotifications, 60000);
 
     // Socket for real-time notifications
-    const backendUrl = (import.meta.env.VITE_API_URL || 'http://localhost:3000/api').replace('/api', '');
-    const socket = io(backendUrl, {
+    const socket = io(import.meta.env.VITE_BACKEND_URL || 'https://web.queenaxe.com', {
       auth: { token: localStorage.getItem('token') }
     });
 
@@ -531,7 +530,7 @@ function LiveClassAlerts() {
                   <div className="flex gap-2 mt-2">
                     {isRestricted ? (
                       <button 
-                        onClick={() => window.open('https://wa.me/918595623713?text=' + encodeURIComponent(`Hi, I need help with restricted class: ${cls.title} in batch ${cls.batch_name}`), '_blank')}
+                        onClick={() => window.open('https://wa.me/917650907755?text=' + encodeURIComponent(`Hi, I need help with restricted class: ${cls.title} in batch ${cls.batch_name}`), '_blank')}
                         className="text-red-600 font-bold text-[10px] uppercase tracking-widest hover:underline"
                       >
                         Contact Us
@@ -816,7 +815,7 @@ export default function StudentDashboard() {
             {/* Floating Contact Support Button */}
             <div className="fixed bottom-6 right-6 z-50">
               <button
-                onClick={() => window.open('https://wa.me/918595623713?text=' + encodeURIComponent(`Hi, I need help with my account/classes.`), '_blank')}
+                onClick={() => window.open('https://wa.me/917650907755?text=' + encodeURIComponent(`Hi, I need help with my account/classes.`), '_blank')}
                 className="flex items-center gap-2 px-6 py-3 bg-green-500 text-white rounded-full font-bold shadow-2xl hover:bg-green-600 transition-all hover:scale-105 active:scale-95 group"
               >
                 <span className="text-xl">💬</span>

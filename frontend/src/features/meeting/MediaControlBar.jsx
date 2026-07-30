@@ -115,8 +115,8 @@ function EndClassModal({ onConfirm, onCancel }) {
 
 function MoreOptionsModal({ onClose, meeting, store, user, screenShareAvailable, isModerator, isOwnHandUp, onMobileShareClick }) {
   const isStudent = user?.role === 'student';
-  const isPresentationMode = store.classInfo?.isPresentationMode === true;
-  const hideControls = isStudent && isPresentationMode;
+  const isEnglishClass = store.classInfo?.language?.toLowerCase() === 'english';
+  const hideControls = isStudent && isEnglishClass;
   const isInsideAndroid = typeof window !== 'undefined' && !!window.AndroidBridge;
 
   const isTeacherSharingScreen = store.screenShareProducerId && (
@@ -255,8 +255,8 @@ export default function MediaControlBar({
   const isOwnHandUp = handInQueue;
 
   const isStudent = user?.role === 'student';
-  const isPresentationMode = store.classInfo?.isPresentationMode === true;
-  const hideControls = isStudent && isPresentationMode;
+  const isEnglishClass = store.classInfo?.language?.toLowerCase() === 'english';
+  const hideControls = isStudent && isEnglishClass;
 
   const isTeacherSharingScreen = store.screenShareProducerId && (
     (store.screenShareUserId === String(user?.id) && (user?.role === 'teacher' || user?.role === 'admin')) ||

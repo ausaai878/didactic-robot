@@ -54,12 +54,12 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
             
-            <!-- Deep link support for edusuiteos://share -->
+            <!-- Deep link support for queenaxe://share -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="edusuiteos" android:host="share" />
+                <data android:scheme="queenaxe" android:host="share" />
             </intent-filter>
         </activity>
 

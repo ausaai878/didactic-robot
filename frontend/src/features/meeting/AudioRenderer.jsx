@@ -1,6 +1,8 @@
 import { useRef, useEffect, useMemo } from 'react';
+import { useAuthStore } from '../../stores/authStore';
 
 export default function AudioRenderer({ consumers }) {
+  const { user } = useAuthStore();
   const audioRefs = useRef({});
   const audioCtxRef = useRef(null);
   const playAttempts = useRef({});
@@ -53,8 +55,13 @@ export default function AudioRenderer({ consumers }) {
   }, []);
 
   const audioConsumers = useMemo(
-    () => Object.entries(consumers || {}).filter(([, c]) => c && c.kind === 'audio'),
-    [consumers]
+    () => Object.entries(consumers || {}).filter(([, c]) => {
+      if (!c || c.kind !== 'audio') return false;
+      // CRITICAL ECHO PREVENTION: Never play local user's own mic or screen audio back into local speakers!
+      if (user?.id && String(c.userId) === String(user.id)) return false;
+      return true;
+    }),
+    [consumers, user?.id]
   );
 
   // Attach audio tracks and force play

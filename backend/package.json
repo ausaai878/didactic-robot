@@ -4,10 +4,8 @@
   "description": "Backend API for Language LMS Platform",
   "main": "src/server.js",
   "scripts": {
-    "start": "node --max-old-space-size=4096 src/server.js",
+    "start": "node --max-old-space-size=2048 src/server.js",
     "dev": "nodemon src/server.js",
-    "migrate": "node -e \"require('./src/migrations/runner').runMigrations().then(() => process.exit(0)).catch(e => { console.error(e); process.exit(1); })\"",
-    "create-admin": "node create-admin.js",
     "db:setup": "node setup-local-db.js",
     "db:seed": "node seed-test-data.js",
     "test": "echo \"Error: no test specified\" && exit 1"
@@ -20,9 +18,7 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
-    "axios": "^1.7.2",
     "bcryptjs": "^3.0.3",
-    "cashfree-pg": "^6.0.4",
     "cors": "^2.8.6",
     "dotenv": "^17.3.1",
     "express": "^5.2.1",

@@ -24,6 +24,8 @@ import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.webkit.SslErrorHandler
+import android.net.http.SslError
 import android.provider.Settings
 import android.net.Uri
 import android.view.WindowManager
@@ -127,7 +129,7 @@ class MeetingKeepAliveService : Service() {
         // Acquire CPU WakeLock to keep JavaScript engine and CPU running when screen is off / app is in background
         if (wakeLock == null) {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "EduSuite:MeetingKeepAlive")
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "QueenAxe:MeetingKeepAlive")
             try {
                 wakeLock?.acquire()
                 Log.d(TAG, "WakeLock acquired")
@@ -141,10 +143,10 @@ class MeetingKeepAliveService : Service() {
             val wm = getSystemService(Context.WIFI_SERVICE) as WifiManager
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "EduSuite:WifiKeepAlive")
+                    wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "QueenAxe:WifiKeepAlive")
                 } else {
                     @Suppress("DEPRECATION")
-                    wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "EduSuite:WifiKeepAlive")
+                    wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "QueenAxe:WifiKeepAlive")
                 }
                 wifiLock?.acquire()
                 Log.d(TAG, "WifiLock acquired")
@@ -456,8 +458,34 @@ class WebViewActivity : AppCompatActivity() {
         return false
     }
 
+    fun downloadFileViaManager(url: String, fileName: String?) {
+        try {
+            val uri = Uri.parse(url)
+            val guessName = fileName ?: android.webkit.URLUtil.guessFileName(url, null, null)
+            val request = android.app.DownloadManager.Request(uri).apply {
+                val cookies = android.webkit.CookieManager.getInstance().getCookie(url)
+                if (cookies != null) {
+                    addRequestHeader("cookie", cookies)
+                }
+                setTitle(guessName)
+                setDescription("Downloading study material...")
+                setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                setDestinationInExternalPublicDir(
+                    android.os.Environment.DIRECTORY_DOWNLOADS,
+                    guessName
+                )
+            }
+            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as android.app.DownloadManager
+            dm.enqueue(request)
+            android.widget.Toast.makeText(applicationContext, "Downloading $guessName...", android.widget.Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            Log.e(TAG, "Download via bridge failed: ${e.message}", e)
+            android.widget.Toast.makeText(applicationContext, "Download failed: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+        }
+    }
+
     private fun setupWebView() {
-        webView.setBackgroundColor(android.graphics.Color.BLACK)
+        webView.setBackgroundColor(android.graphics.Color.WHITE)
         webView.setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null)
         webView.isFocusable = true
         webView.isFocusableInTouchMode = true
@@ -477,6 +505,13 @@ class WebViewActivity : AppCompatActivity() {
             allowContentAccess = true
             @Suppress("DEPRECATION")
             allowUniversalAccessFromFileURLs = false
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                isAlgorithmicDarkeningAllowed = false
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                @Suppress("DEPRECATION")
+                forceDark = android.webkit.WebSettings.FORCE_DARK_OFF
+            }
         }
 
         webView.addJavascriptInterface(AndroidBridge(this), "AndroidBridge")
@@ -545,15 +580,10 @@ class WebViewActivity : AppCompatActivity() {
                     }
                 }
 
-                // If it is a file download or study material upload file, open it in Chrome/system viewer
+                // If it is a file download or study material upload file, download it via DownloadManager
                 if (isDownloadableOrDocument(url)) {
-                    try {
-                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                        startActivity(intent)
-                        return true
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Failed to open document URL: ${e.message}")
-                    }
+                    downloadFileViaManager(url, null)
+                    return true
                 }
 
                 // External links (not our domain) should open in system browser
@@ -579,6 +609,24 @@ class WebViewActivity : AppCompatActivity() {
                 failingUrl: String?
             ) {
                 Log.e(TAG, "WebView error $errorCode: $description at $failingUrl")
+                if (failingUrl != null && (failingUrl.contains("queenaxe.com") || failingUrl.contains("localhost") || failingUrl.contains("127.0.0.1"))) {
+                    showCustomErrorPage(view, failingUrl, description ?: "Connection aborted")
+                }
+            }
+
+            override fun onReceivedSslError(
+                view: WebView?,
+                handler: SslErrorHandler?,
+                error: SslError?
+            ) {
+                val host = Uri.parse(error?.url ?: "").host
+                if (host != null && (host.contains("queenaxe.com") || host.contains("localhost") || host.contains("127.0.0.1"))) {
+                    Log.w(TAG, "SSL Error on $host: ${error?.primaryError}. Proceeding anyway to support older trust stores.")
+                    handler?.proceed()
+                } else {
+                    Log.e(TAG, "SSL Error on external domain: ${error?.url}. Cancelling load.")
+                    handler?.cancel()
+                }
             }
         }
 
@@ -930,6 +978,130 @@ class WebViewActivity : AppCompatActivity() {
         }
     }
 
+    private fun showCustomErrorPage(view: WebView?, failingUrl: String, errorDesc: String) {
+        val html = """
+            <!DOCTYPE html>
+            <html>
+            <head>
+                <meta charset="UTF-8">
+                <meta name="viewport" content="width=device-width, initial-scale=1.0">
+                <title>Connection Error</title>
+                <style>
+                    body {
+                        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+                        background-color: #f7f9fa;
+                        color: #1a202c;
+                        display: flex;
+                        flex-direction: column;
+                        align-items: center;
+                        justify-content: center;
+                        min-height: 90vh;
+                        margin: 0;
+                        padding: 20px;
+                        text-align: center;
+                    }
+                    .card {
+                        background: white;
+                        border-radius: 16px;
+                        box-shadow: 0 4px 20px rgba(0, 0, 0, 0.05);
+                        padding: 32px 24px;
+                        max-width: 400px;
+                        width: 100%;
+                        border: 1px solid #edf2f7;
+                        box-sizing: border-box;
+                    }
+                    .icon {
+                        font-size: 48px;
+                        color: #e53e3e;
+                        margin-bottom: 16px;
+                    }
+                    h1 {
+                        font-size: 22px;
+                        margin: 0 0 12px 0;
+                        color: #2d3748;
+                        font-weight: 700;
+                    }
+                    p {
+                        font-size: 14px;
+                        color: #718096;
+                        line-height: 1.5;
+                        margin: 0 0 24px 0;
+                    }
+                    .btn {
+                        background-color: #3182ce;
+                        color: white;
+                        border: none;
+                        border-radius: 8px;
+                        padding: 12px 24px;
+                        font-size: 14px;
+                        font-weight: 600;
+                        cursor: pointer;
+                        transition: background-color 0.2s;
+                        width: 100%;
+                        box-sizing: border-box;
+                    }
+                    .btn:hover {
+                        background-color: #2b6cb0;
+                    }
+                    .troubleshoot {
+                        margin-top: 24px;
+                        text-align: left;
+                        border-top: 1px solid #edf2f7;
+                        padding-top: 20px;
+                    }
+                    .troubleshoot h2 {
+                        font-size: 14px;
+                        color: #4a5568;
+                        margin: 0 0 10px 0;
+                        font-weight: 600;
+                    }
+                    .troubleshoot ol {
+                        margin: 0;
+                        padding-left: 20px;
+                        font-size: 12px;
+                        color: #718096;
+                    }
+                    .troubleshoot li {
+                        margin-bottom: 8px;
+                    }
+                    .error-detail {
+                        font-size: 11px;
+                        color: #a0aec0;
+                        margin-top: 16px;
+                        font-family: monospace;
+                    }
+                </style>
+            </head>
+            <body>
+                <div class="card">
+                    <div class="icon">⚠️</div>
+                    <h1>Unable to Connect</h1>
+                    <p>We couldn't connect to QueenAxe servers. Please check your internet connection or settings.</p>
+                    
+                    <button class="btn" onclick="window.location.href='$failingUrl'">Try Again</button>
+                    
+                    <div class="troubleshoot">
+                        <h2>Xiaomi / Redmi / POCO Troubleshooting:</h2>
+                        <ol>
+                            <li>Go to phone <b>Settings</b> &gt; <b>Apps</b> &gt; <b>Manage Apps</b>.</li>
+                            <li>Select <b>QueenAxe</b> from the list.</li>
+                            <li>Tap <b>Restrict data usage</b>.</li>
+                            <li>Make sure both <b>Wi-Fi</b> and <b>Mobile Data</b> are <b>Checked (Allowed)</b>.</li>
+                            <li>Force stop the app and open it again.</li>
+                        </ol>
+                    </div>
+                    
+                    <div class="error-detail">Code: $errorDesc</div>
+                </div>
+            </body>
+            </html>
+        """.trimIndent()
+        
+        runOnUiThread {
+            view?.loadDataWithBaseURL(failingUrl, html, "text/html", "UTF-8", null)
+        }
+    }
+
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
@@ -1024,6 +1196,22 @@ class WebViewActivity : AppCompatActivity() {
         fun isAndroidApp(): Boolean = true
 
         @JavascriptInterface
+        fun downloadFile(url: String) {
+            Log.d(TAG, "AndroidBridge.downloadFile(url=$url) called")
+            activity.runOnUiThread {
+                activity.downloadFileViaManager(url, null)
+            }
+        }
+
+        @JavascriptInterface
+        fun downloadFile(url: String, fileName: String?) {
+            Log.d(TAG, "AndroidBridge.downloadFile(url=$url, fileName=$fileName) called")
+            activity.runOnUiThread {
+                activity.downloadFileViaManager(url, fileName)
+            }
+        }
+
+        @JavascriptInterface
         fun getDeviceId(): String {
             return try {
                 android.provider.Settings.Secure.getString(
@@ -1047,6 +1235,21 @@ class WebViewActivity : AppCompatActivity() {
                 }
             } catch (e: Exception) {
                 "Android Device"
+            }
+        }
+
+        @JavascriptInterface
+        fun openAppSettings() {
+            Log.d(TAG, "AndroidBridge.openAppSettings() called")
+            activity.runOnUiThread {
+                try {
+                    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.parse("package:${activity.packageName}")
+                    }
+                    activity.startActivity(intent)
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to open app settings: ${e.message}")
+                }
             }
         }
     }

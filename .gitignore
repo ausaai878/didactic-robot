@@ -35,7 +35,6 @@ razorpayapikeytestmode.csv
 *.zip
 *.sql
 !backend/src/config/*.sql
-!backend/src/migrations/*.sql
 
 # Old deployment files (use deploy-local/ and server-scripts/ instead)
 deploy.sh
@@ -65,8 +64,3 @@ backend/chat_data/
 
 # Deployment archives
 deploy.tar.gz
-CASHFREE_TEST_CREDENTIALS.txt
-apk_builds/
-*.ts
-test.*
-test_*

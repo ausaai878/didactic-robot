@@ -2,7 +2,6 @@ const express = require('express');
 const cors = require('cors');
 const http = require('http');
 const https = require('https');
-const vm = require('vm');
 const socketIo = require('socket.io');
 const cron = require('node-cron');
 const fs = require('fs');
@@ -14,58 +13,23 @@ const pool = require('./config/database');
 // ============================================================
 // ENVIRONMENT VALIDATION
 // ============================================================
-console.log('🔍 Validating environment variables...');
-
-// Support Railway's DATABASE_URL or individual DB vars
-const requiredEnvVars = ['JWT_SECRET'];
-
-// Check if we have either DATABASE_URL or individual DB credentials
-const hasDatabaseUrl = !!process.env.DATABASE_URL;
-const hasIndividualDbVars = process.env.DB_HOST && process.env.DB_PORT && 
-                            process.env.DB_NAME && process.env.DB_USER && 
-                            process.env.DB_PASSWORD;
-
-if (!hasDatabaseUrl && !hasIndividualDbVars) {
-  console.error('❌ CRITICAL: Missing database configuration!');
-  console.error('   Either set DATABASE_URL or all of: DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD');
-  console.error('');
-  console.error('   For Railway deployment:');
-  console.error('   1. Go to your backend service Variables tab');
-  console.error('   2. Click "+ New Variable" → "Variable Reference"');
-  console.error('   3. Select your Postgres service → DATABASE_URL');
-  console.error('');
-  process.exit(1);
-}
-
-console.log(`✅ Database config: ${hasDatabaseUrl ? 'DATABASE_URL' : 'Individual credentials'}`);
+const requiredEnvVars = [
+  'DB_HOST', 'DB_PORT', 'DB_NAME', 'DB_USER', 'DB_PASSWORD',
+  'JWT_SECRET', 'JWT_EXPIRE', 'FRONTEND_URL'
+];
 
 const missingEnvVars = requiredEnvVars.filter(varName => !process.env[varName]);
 
 if (missingEnvVars.length > 0) {
   console.error('❌ CRITICAL: Missing required environment variables:');
   missingEnvVars.forEach(varName => console.error(`   - ${varName}`));
-  console.error('\nPlease configure these in your .env file or Railway dashboard before starting the server.');
+  console.error('\nPlease configure these in your .env file before starting the server.');
   process.exit(1);
-}
-
-console.log('✅ Required environment variables present');
-
-// Set JWT_EXPIRE default if not provided
-if (!process.env.JWT_EXPIRE) {
-  process.env.JWT_EXPIRE = '24h';
-  console.log('ℹ️  JWT_EXPIRE not set, using default: 24h');
-}
-
-// Set default FRONTEND_URL for CORS if not provided
-if (!process.env.FRONTEND_URL) {
-  process.env.FRONTEND_URL = 'http://localhost:5173';
-  console.warn('⚠️  WARNING: FRONTEND_URL not set, using default: http://localhost:5173');
-  console.warn('   This will cause CORS errors in production!');
 }
 
 // Warn about optional but recommended variables
 const recommendedEnvVars = [
-  'BACKEND_URL', 'CASHFREE_APP_ID', 'CASHFREE_SECRET_KEY'
+  'BACKEND_URL', 'RAZORPAY_KEY_ID', 'RAZORPAY_KEY_SECRET'
 ];
 
 const missingRecommended = recommendedEnvVars.filter(varName => !process.env[varName]);
@@ -109,7 +73,7 @@ const app = express();
 const server = http.createServer(app);
 const io = socketIo(server, {
   pingInterval: 30000,
-  pingTimeout: 1200000,
+  pingTimeout: 60000,
   cors: {
     // Allow the web frontend AND the Android native socket.io-client.
     // Native Java/Kotlin socket.io clients send either no Origin header or
@@ -137,28 +101,19 @@ const io = socketIo(server, {
   allowEIO3: true,
 });
 
-// Make io available to controllers (e.g. liveClassController emits units-updated)
+// Make io available to controllers
 setIo(io);
+app.set('io', io);
 
 // Mount /meeting namespace (mediasoup SFU signalling)
 mountMeetingNamespace(io);
+app.set('meetingNs', io.of('/meeting'));
 // Mount /mobile-share namespace (WebRTC P2P relay)
 mountMobileShareNamespace(io);
 
 // Middleware
 app.use(cors({
-  origin: (origin, callback) => {
-    if (!origin) return callback(null, true); // native apps / curl
-    const allowed = [
-      process.env.FRONTEND_URL,
-      'https://lavish-surprise-production-5b81.up.railway.app',
-      'http://localhost:5173',
-      'http://localhost:3000',
-    ].filter(Boolean);
-    if (allowed.some(u => origin.startsWith(u))) return callback(null, true);
-    if (origin === 'null') return callback(null, true);
-    return callback(null, true); // allow all for flexibility
-  },
+  origin: process.env.FRONTEND_URL,
   credentials: true,
 }));
 app.use(express.json());
@@ -177,8 +132,13 @@ app.get('/uploads/:filename', (req, res) => {
   if (!fs.existsSync(filePath)) {
     return res.status(404).json({ error: 'File not found' });
   }
-  // Set inline so PDFs/images open in browser, not download
-  res.setHeader('Content-Disposition', 'inline');
+  // Set inline or attachment depending on query param
+  const isDownload = req.query.download === '1';
+  if (isDownload) {
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  } else {
+    res.setHeader('Content-Disposition', 'inline');
+  }
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.sendFile(filePath);
 });
@@ -328,7 +288,7 @@ io.on('connection', (socket) => {
     
     try {
       const chatStorage = require('./utils/chatStorage');
-      const messages = chatStorage.getBatchChat(String(batchId), type).slice(-150);
+      const messages = chatStorage.getMessagesWithinRetention(String(batchId), type, 16);
       socket.emit('batch-history', { batchId: String(batchId), type, messages });
     } catch (err) {
       console.error('[BATCH-CHAT] Error sending history on join:', err.message);
@@ -341,8 +301,7 @@ io.on('connection', (socket) => {
       const chatStorage = require('./utils/chatStorage');
       const batchId = String(data?.batchId || data);
       const type = data?.type || null;
-      const limit = Math.min(data?.limit || 150, 300);
-      const messages = chatStorage.getBatchChat(batchId, type).slice(-limit);
+      const messages = chatStorage.getMessagesWithinRetention(batchId, type, 16);
       socket.emit('batch-history', { batchId, type, messages });
     } catch (err) {
       console.error('[BATCH-CHAT] Error serving history:', err.message);
@@ -358,7 +317,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('send-batch-message', (data) => {
-    const text = data?.message || data?.text || '';
+    const text = data?.message?.message || data?.message || data?.text || '';
     const check = checkMessage(text);
     if (check.blocked) {
       socket.emit('message-blocked', { reason: check.reason });
@@ -366,6 +325,32 @@ io.on('connection', (socket) => {
     }
     const roomSuffix = data.type === 'internal' ? '-internal' : '-standard';
     io.to(`batch-${data.batchId}${roomSuffix}`).emit('new-batch-message', data);
+
+    // Notify tagged/mentioned users
+    const msg = data?.message || {};
+    const mentions = msg.mentions || data.mentions;
+    if (Array.isArray(mentions) && mentions.length > 0) {
+      for (const m of mentions) {
+        if (m.id) {
+          io.to(`user-${m.id}`).emit('user-mentioned', {
+            batchId: data.batchId,
+            senderName: msg.user_name || 'Someone',
+            message: msg.message || text
+          });
+        }
+      }
+    }
+  });
+
+  socket.on('edit-batch-message', (data) => {
+    const text = data?.message?.message || data?.message || '';
+    const check = checkMessage(text);
+    if (check.blocked) {
+      socket.emit('message-blocked', { reason: check.reason });
+      return;
+    }
+    const roomSuffix = data.type === 'internal' ? '-internal' : '-standard';
+    io.to(`batch-${data.batchId}${roomSuffix}`).emit('batch-message-edited', data);
   });
 
   socket.on('batch-typing', (data) => {
@@ -414,8 +399,84 @@ process.on('uncaughtException', (err) => {
   }
 });
 
+// ── Run DB migrations BEFORE crons start ─────────────────────────────────────
+// Migrations are in backend/src/migrations/*.sql, applied in filename order.
+// Each migration runs at most once (tracked in migrations_log table).
+// This MUST complete before crons start so the UNIQUE constraint on
+// class_unit_consumption exists before consumeUnitsForClass() is ever called.
+runMigrations().then(async () => {
+  // Run recording cleanup immediately on startup — purges any recordings older than
+  // 48h that were missed while the server was down (e.g. May 4th recordings on May 7th).
+  console.log('🔄 Running initial recording cleanup on startup...');
+  try {
+    const { runRecordingCleanup } = require('./controllers/recordingController');
+    await runRecordingCleanup();
+    console.log('✅ Startup recording cleanup complete');
+  } catch (err) {
+    console.error('❌ Startup recording cleanup error:', err.message);
+  }
+
+  // Recover any interrupted recording sessions from crash/reboots
+  console.log('🔄 Running startup recording recovery...');
+  try {
+    const recordingService = require('./services/recordingService');
+    await recordingService.recoverInterruptedRecordings();
+    console.log('✅ Startup recording recovery complete');
+    
+    // Auto-process any recovered queued recordings immediately on startup (Disabled to strictly restrict processing to midnight cron or manual admin triggers)
+    // console.log('🔄 Processing recovered queued recordings on startup...');
+    // await recordingService.processAllQueuedRecordings();
+  } catch (err) {
+    console.error('❌ Startup recording recovery error:', err.message);
+  }
+
+
+  // Run class expiry immediately on startup — catches any classes that completed
+  // while the server was down/restarting. Don't wait 15 minutes for first cron tick.
+  console.log('🔄 Running initial class expiry check on startup...');
+  try {
+    await autoExpireClasses();
+
+    // Fallback: catch scheduled-but-never-started classes well past their end time
+    const result = await pool.query(
+      `UPDATE live_classes
+       SET status = 'completed',
+           ended_at = CASE WHEN ended_at IS NULL THEN NOW() ELSE ended_at END,
+           actual_duration_minutes = CASE
+             WHEN started_at IS NOT NULL AND ended_at IS NULL
+             THEN EXTRACT(EPOCH FROM (NOW() - started_at)) / 60
+             ELSE actual_duration_minutes
+           END
+       WHERE status = 'scheduled'
+         AND scheduled_at + (duration * interval '1 minute') < NOW() - interval '2 hours'
+       RETURNING id, batch_id`
+    );
+    if (result.rows.length > 0) {
+      console.log(`✅ Startup: marked ${result.rows.length} stale scheduled class(es) as completed`);
+      for (const cls of result.rows) {
+        if (cls.batch_id) {
+          try {
+            await consumeUnitsForClass(cls.id, cls.batch_id);
+          } catch (err) {
+            console.error(`❌ Startup unit consumption failed for class ${cls.id}:`, err.message);
+          }
+        }
+      }
+    } else {
+      console.log('✅ Startup class expiry check complete — no stale classes found');
+    }
+  } catch (err) {
+    console.error('❌ Startup class expiry error:', err.message);
+  }
+}).catch(err => {
+  console.error('❌ CRITICAL: Startup migration/validation failed:', err.message);
+  console.error('Server cannot start safely — exiting to prevent data corruption.');
+  process.exit(1);
+});
+
 // ── Cron jobs ─────────────────────────────────────────────────────────────────
-// NOTE: migrations run during startup (see startServer() at end of file)
+// NOTE: migrations run first (above), so indexes are guaranteed to exist
+// before any cron tick fires.
 cron.schedule('0 * * * *', async () => {
   try {
     console.log('🧹 Running demo account cleanup...');
@@ -508,19 +569,23 @@ cron.schedule('0 2 * * *', async () => {
 });
 
 // Recording cleanup — delete recordings (file + DB) older than 48 hours (runs every 6 hours)
-cron.schedule('0 */6 * * *', async () => {
+// Recording residue & 48h cleanup cron (runs daily at 12:30 AM Midnight IST and every 6 hours)
+cron.schedule('30 0 * * *', async () => {
   try {
+    console.log('🗑️ [CRON] Running 12:30 AM Midnight IST recording residue & 48h cleanup...');
     const { runRecordingCleanup } = require('./controllers/recordingController');
     await runRecordingCleanup();
   } catch (error) {
     console.error('❌ Recording cleanup error:', error);
   }
+}, {
+  timezone: "Asia/Kolkata"
 });
 
-// Process queued recordings (runs daily at midnight IST)
+// Process queued recordings sequentially (runs daily at 12:00 AM Midnight IST)
 cron.schedule('0 0 * * *', async () => {
   try {
-    console.log('🔄 Running midnight recording processing (IST)...');
+    console.log('🔄 [CRON] Starting 12:00 AM Midnight IST recording processing queue...');
     const recordingService = require('./services/recordingService');
     await recordingService.processAllQueuedRecordings();
   } catch (error) {
@@ -561,7 +626,7 @@ cron.schedule('*/30 * * * *', async () => {
   }
 });
 
-// Auto-delete batch chat messages older than 48 hours (runs every hour)
+// Auto-delete batch chat messages older than 16 days (runs every hour)
 cron.schedule('0 * * * *', async () => {
   try {
     const chatStorage = require('./utils/chatStorage');
@@ -573,17 +638,28 @@ cron.schedule('0 * * * *', async () => {
     if (!fs.existsSync(CHAT_DIR)) return;
 
     const files = fs.readdirSync(CHAT_DIR).filter(f => f.endsWith('.json'));
-    const cutoff = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000); // 14 days ago (Task 32B)
+    const cutoffTime = Date.now() - (16 * 24 * 60 * 60 * 1000); // Strictly 16 days ago
     let totalDeleted = 0;
 
     for (const file of files) {
-      const batchId = file.replace('batch_', '').replace('.json', '');
-      const messages = chatStorage.getBatchChat(batchId);
-      const toDelete = messages.filter(m => new Date(m.created_at) <= cutoff);
-      const filtered = messages.filter(m => new Date(m.created_at) > cutoff);
+      const isInternal = file.endsWith('_internal.json');
+      const batchId = file.replace('batch_', '').replace('_internal.json', '').replace('.json', '');
+      const type = isInternal ? 'internal' : null;
+      const messages = chatStorage.getBatchChat(batchId, type);
+
+      const toDelete = [];
+      const filtered = [];
+
+      for (const m of messages) {
+        const ts = new Date(m.created_at).getTime();
+        if (!isNaN(ts) && ts < cutoffTime) {
+          toDelete.push(m);
+        } else {
+          filtered.push(m);
+        }
+      }
 
       if (toDelete.length > 0) {
-        // Also delete associated media files (Task 32B)
         for (const m of toDelete) {
           if (m.media_url && m.media_url.startsWith('/uploads/')) {
             const filename = m.media_url.replace('/uploads/', '');
@@ -593,7 +669,7 @@ cron.schedule('0 * * * *', async () => {
             }
           }
         }
-        chatStorage.saveBatchChat(batchId, filtered);
+        chatStorage.saveBatchChat(batchId, filtered, type);
         totalDeleted += toDelete.length;
       }
     }
@@ -619,8 +695,8 @@ cron.schedule('*/1 * * * *', async () => {
   }
 });
 
-// mediasoup orphan room sweep (runs every 15 minutes)
-cron.schedule('*/15 * * * *', async () => {
+// mediasoup aggressive orphan room & transport sweep (runs every 3 minutes - P-3 requirement)
+cron.schedule('*/3 * * * *', async () => {
   try {
     await mediasoupSvc.sweepOrphanedRooms();
   } catch (error) {
@@ -667,7 +743,7 @@ cron.schedule('*/30 * * * *', async () => {
     const ageRes = await pool.query(`
       SELECT id, file_path 
       FROM class_recordings 
-      WHERE (started_at < NOW() - INTERVAL '48 hours' OR status = 'failed')
+      WHERE (started_at < NOW() - INTERVAL '48 hours')
     `);
     
     // 2. Delete by Count (Keep only last 2 per batch)
@@ -690,12 +766,19 @@ cron.schedule('*/30 * * * *', async () => {
       uniqueIds.add(rec.id);
 
       // Remove from disk
-      if (rec.file_path && fs.existsSync(rec.file_path)) {
-        try {
-          fs.unlinkSync(rec.file_path);
-          deletedFiles++;
-        } catch (e) {
-          console.warn(`Failed to delete recording file: ${rec.file_path}`, e.message);
+      if (rec.file_path) {
+        let resolvedPath = rec.file_path;
+        const RECORDINGS_DIR = process.env.RECORDING_OUTPUT_DIR || require('path').join(__dirname, '../../class-recordings');
+        if (!fs.existsSync(resolvedPath)) {
+          resolvedPath = path.join(RECORDINGS_DIR, path.basename(rec.file_path));
+        }
+        if (fs.existsSync(resolvedPath)) {
+          try {
+            fs.unlinkSync(resolvedPath);
+            deletedFiles++;
+          } catch (e) {
+            console.warn(`Failed to delete recording file: ${resolvedPath}`, e.message);
+          }
         }
       }
 
@@ -703,7 +786,7 @@ cron.schedule('*/30 * * * *', async () => {
       await pool.query('DELETE FROM class_recordings WHERE id = $1', [rec.id]);
     }
 
-    // 3. Clean up orphaned .sdp and .mp4 part files in the directory
+    // 3. Clean up orphaned part and temp files in the directory
     const RECORDINGS_DIR = process.env.RECORDING_OUTPUT_DIR || require('path').join(__dirname, '../../class-recordings');
     if (fs.existsSync(RECORDINGS_DIR)) {
       const files = fs.readdirSync(RECORDINGS_DIR);
@@ -711,9 +794,8 @@ cron.schedule('*/30 * * * *', async () => {
       for (const file of files) {
         const filePath = path.join(RECORDINGS_DIR, file);
         const stats = fs.statSync(filePath);
-        // Delete any file older than 24 hours that isn't currently being used
-        // or any .sdp/.tmp file older than 1 hour
-        if ((file.endsWith('.sdp') || file.endsWith('.tmp')) && (now - stats.mtimeMs) > 3600000) {
+        // Clean up orphaned .sdp, .tmp, .mkv, .placeholder, and metadata .json files older than 24 hours
+        if ((file.endsWith('.sdp') || file.endsWith('.tmp') || file.endsWith('.mkv') || file.endsWith('.placeholder') || file.endsWith('.json')) && (now - stats.mtimeMs) > 24 * 3600000) {
           try { fs.unlinkSync(filePath); } catch(_) {}
         }
       }
@@ -832,136 +914,37 @@ cron.schedule('0 4 * * *', async () => {
   }
 });
 
-// Start server ONLY after migrations complete
-async function startServer() {
-  try {
-    console.log('');
-    console.log('═══════════════════════════════════════════════════');
-    console.log('🚀 Starting EduSuite OS Backend Server');
-    console.log('═══════════════════════════════════════════════════');
-    console.log('');
+server.listen(PORT, async () => {
+  // Migrations already ran before crons started (see runMigrations above).
+  // Initialize mediasoup worker pool now that server is listening.
+  mediasoupSvc.init().then(() => {
+    console.log('✅ mediasoup worker pool initialized');
+  }).catch(err => {
+    console.error('❌ mediasoup init failed:', err.message);
+    // Non-fatal for other LMS features, but meeting will not work
+  });
 
-    // Wait for migrations to complete
-    await runMigrations();
-    console.log('');
 
-    // Run startup tasks
-    console.log('🔄 Running startup tasks...');
-    
-    // Recording cleanup
-    try {
-      const { runRecordingCleanup } = require('./controllers/recordingController');
-      await runRecordingCleanup();
-      console.log('✅ Startup recording cleanup complete');
-    } catch (err) {
-      console.warn('⚠️  Startup recording cleanup error:', err.message);
-    }
-
-    // Recording recovery
-    try {
-      const recordingService = require('./services/recordingService');
-      await recordingService.recoverInterruptedRecordings();
-      console.log('✅ Startup recording recovery complete');
-    } catch (err) {
-      console.warn('⚠️  Startup recording recovery error:', err.message);
-    }
-
-    // Class expiry check
-    try {
-      await autoExpireClasses();
-      
-      const result = await pool.query(
-        `UPDATE live_classes
-         SET status = 'completed',
-             ended_at = CASE WHEN ended_at IS NULL THEN NOW() ELSE ended_at END,
-             actual_duration_minutes = CASE
-               WHEN started_at IS NOT NULL AND ended_at IS NULL
-               THEN EXTRACT(EPOCH FROM (NOW() - started_at)) / 60
-               ELSE actual_duration_minutes
-             END
-         WHERE status = 'scheduled'
-           AND scheduled_at + (duration * interval '1 minute') < NOW() - interval '2 hours'
-         RETURNING id, batch_id`
-      );
-      
-      if (result.rows.length > 0) {
-        console.log(`✅ Marked ${result.rows.length} stale scheduled class(es) as completed`);
-        for (const cls of result.rows) {
-          if (cls.batch_id) {
-            try {
-              await consumeUnitsForClass(cls.id, cls.batch_id);
-            } catch (err) {
-              console.error(`❌ Unit consumption failed for class ${cls.id}:`, err.message);
-            }
-          }
-        }
-      } else {
-        console.log('✅ Class expiry check complete');
-      }
-    } catch (err) {
-      console.warn('⚠️  Startup class expiry error:', err.message);
-    }
-
-    console.log('');
-    console.log('🌐 Starting HTTP server...');
-
-    // Start the server
-    server.listen(PORT, async () => {
-      // Initialize mediasoup (non-fatal if it fails)
-      try {
-        await mediasoupSvc.init();
-        console.log('✅ Mediasoup worker pool initialized');
-      } catch (err) {
-        console.warn('⚠️  Mediasoup init failed:', err.message);
-        console.warn('   Video conferencing features will be disabled');
-      }
-
-      console.log('');
-      console.log('╔═══════════════════════════════════════════════════════╗');
-      console.log('║                                                       ║');
-      console.log('║   ✅ EduSuite OS Backend - ONLINE                     ║');
-      console.log('║                                                       ║');
-      console.log(`║   Server:      http://localhost:${PORT.toString().padEnd(21)}║`);
-      console.log(`║   Environment: ${(process.env.NODE_ENV || 'development').padEnd(35)}║`);
-      console.log('║                                                       ║');
-      console.log('║   📚 Ready to serve API requests                      ║');
-      console.log('║   🔌 Socket.IO ready for real-time connections        ║');
-      console.log('║   💾 Database connected and migrated                  ║');
-      console.log('║                                                       ║');
-      console.log('╚═══════════════════════════════════════════════════════╝');
-      console.log('');
-    });
-  } catch (err) {
-    console.error('');
-    console.error('╔═══════════════════════════════════════════════════════╗');
-    console.error('║                                                       ║');
-    console.error('║   ❌ CRITICAL ERROR - SERVER CANNOT START             ║');
-    console.error('║                                                       ║');
-    console.error('╚═══════════════════════════════════════════════════════╝');
-    console.error('');
-    console.error('Error:', err.message);
-    console.error('');
-    
-    if (err.message.includes('ENOTFOUND') || err.message.includes('getaddrinfo')) {
-      console.error('🔍 DATABASE CONNECTION FAILED');
-      console.error('');
-      console.error('Possible causes:');
-      console.error('  1. DATABASE_URL environment variable is not set');
-      console.error('  2. Database hostname cannot be resolved');
-      console.error('  3. Database service is not running');
-      console.error('');
-      console.error('For Railway deployment:');
-      console.error('  1. Go to your backend service in Railway dashboard');
-      console.error('  2. Click "Variables" tab');
-      console.error('  3. Add variable reference: ${{Postgres.DATABASE_URL}}');
-      console.error('');
-    }
-    
-    process.exit(1);
-  }
-}
-
-// Start the server
-startServer();
+  console.log(`
+╔═══════════════════════════════════════════════════════╗
+║                                                       ║
+║   🚀 Language LMS API Server                         ║
+║                                                       ║
+║   Server running on: http://localhost:${PORT}        ║
+║   Environment: ${process.env.NODE_ENV}                          ║
+║                                                       ║
+║   📚 API Endpoints:                                   ║
+║   - POST /api/auth/register                          ║
+║   - POST /api/auth/login                             ║
+║   - GET  /api/courses                                ║
+║   - GET  /api/assignments/my-assignments             ║
+║   - GET  /api/live-classes/my-classes                ║
+║                                                       ║
+║   ✅ Database: Connected                              ║
+║   ✅ Socket.IO: Ready                                 ║
+║                                                       ║
+╚═══════════════════════════════════════════════════════╝
+  `);
+});
 
 module.exports = { app, io };

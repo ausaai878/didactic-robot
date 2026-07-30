@@ -1,6 +1,7 @@
-import { memo, useRef, useEffect } from 'react';
+import { memo, useRef, useEffect, useMemo } from 'react';
 import useMeetingStore from '../../stores/meetingStore';
 import { meeting as socketMeeting } from '../../services/meetingSocket';
+import { useBackgroundBlur } from '../../hooks/useBackgroundBlur';
 
 const GRADIENTS = [
   'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)', // Orange
@@ -39,18 +40,32 @@ const ParticipantTile = memo(function ParticipantTile({
     (s.activeSpeakers || []).some((sp) => sp && sp.userId && String(sp.userId) === String(userId))
   );
 
+  const remoteStream = useMemo(() => {
+    return !isLocal && track ? new MediaStream([track]) : null;
+  }, [isLocal, track]);
+
+  const { blurredStream: blurredRemoteStream } = useBackgroundBlur(
+    !isLocal && mediaState?.blur ? remoteStream : null,
+    null,
+    !isLocal && mediaState?.blur ? true : false
+  );
+
+  const activeVideoTrack = !isLocal && mediaState?.blur && blurredRemoteStream
+    ? blurredRemoteStream.getVideoTracks()[0] || null
+    : track;
+
   useEffect(() => {
     const el = videoRef.current;
-    if (!el || !track) {
+    if (!el || !activeVideoTrack) {
       consumerResumedRef.current = false;
       return;
     }
     
-    console.log(`[TILE] attaching track ${track.id} (kind=${track.kind}) to user ${userId} local=${isLocal}`);
+    console.log(`[TILE] attaching track ${activeVideoTrack.id} (kind=${activeVideoTrack.kind}) to user ${userId} local=${isLocal}`);
     
     // Create new stream each time to ensure fresh connection
     try {
-      const stream = new MediaStream([track]);
+      const stream = new MediaStream([activeVideoTrack]);
       el.srcObject = stream;
     } catch (e) {
       console.error(`[TILE] failed to create MediaStream for user ${userId}:`, e);
@@ -67,9 +82,11 @@ const ParticipantTile = memo(function ParticipantTile({
 
     // ── Simulcast Optimization ──
     // If not local and it's a video track, set preferred layers based on tile size
-    if (!isLocal && track.kind === 'video' && !consumerResumedRef.current) {
+    if (!isLocal && activeVideoTrack?.kind === 'video' && !consumerResumedRef.current) {
       const store = useMeetingStore.getState();
-      const consumer = Object.values(store.consumers || {}).find(c => c && c.track?.id === track.id);
+      const consumer = track
+        ? Object.values(store.consumers || {}).find(c => c && c.track?.id === track.id)
+        : null;
       if (consumer && consumer.appData?.source !== 'screen') {
         let spatialLayer = 2; // Default High (720p)
         if (size === 'small') spatialLayer = 0; // Low (180p)
@@ -100,9 +117,9 @@ const ParticipantTile = memo(function ParticipantTile({
       }
       consumerResumedRef.current = false;
     };
-  }, [track, userId, isLocal, size]);
+  }, [activeVideoTrack, track, userId, isLocal, size]);
 
-  const hasVideo = !!track;
+  const hasVideo = !!activeVideoTrack;
   const micOn = !!mediaState?.mic;
 
   const initials = typeof name === 'string'

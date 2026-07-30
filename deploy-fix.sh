@@ -6,7 +6,7 @@ set -e
 
 VPS_HOST="31.97.60.80"
 VPS_USER="root"
-VPS_PASSWORD="/WnV+be@qyL2cH5U"
+VPS_PASSWORD='/WnV+be@qyL2cH5U'
 VPS_DIR="/var/www/web.queenaxe.com"
 
 echo "🚀 Deploying LMS with recording & meeting fixes to $VPS_HOST..."

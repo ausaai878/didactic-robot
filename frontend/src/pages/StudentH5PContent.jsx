@@ -136,7 +136,7 @@ export default function StudentH5PContent() {
               You are restricted from <strong>{selectedBatch.name}</strong>, or Contact Us for Help.
             </p>
             <button
-              onClick={() => window.open('https://wa.me/918595623713?text=' + encodeURIComponent(`Hi, I need help with restricted interactive content in batch: ${selectedBatch.name}`), '_blank')}
+              onClick={() => window.open('https://wa.me/917650907755?text=' + encodeURIComponent(`Hi, I need help with restricted interactive content in batch: ${selectedBatch.name}`), '_blank')}
               className="px-6 py-2.5 bg-red-500 text-white font-bold rounded-lg hover:bg-red-600 transition-colors"
             >
               Contact Us
@@ -150,7 +150,7 @@ export default function StudentH5PContent() {
               Interactive content is unavailable while your batch is on hold. Please contact admin to replenish credits.
             </p>
             <button
-              onClick={() => window.open('https://wa.me/918595623713?text=' + encodeURIComponent(`Hi, I need help with my batch on hold: ${selectedBatch.name}. I want to unlock interactive content.`), '_blank')}
+              onClick={() => window.open('https://wa.me/917650907755?text=' + encodeURIComponent(`Hi, I need help with my batch on hold: ${selectedBatch.name}. I want to unlock interactive content.`), '_blank')}
               className="px-6 py-2.5 bg-amber-500 text-white font-bold rounded-lg hover:bg-amber-600 transition-colors"
             >
               Contact Admin to Unlock

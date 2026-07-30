@@ -384,12 +384,15 @@ exports.processClassCompletion = async (classId, manualEndByTeacher = false) => 
     }
 
     // 2. Calculate actual duration (Teacher Presence)
-    // We use teacher_last_seen_at if they didn't manually end
-    const endTime = new Date();
-    const startTime = new Date(classData.teacher_joined_at || classData.started_at || classData.scheduled_at);
-    const duration = Math.round((endTime - startTime) / 60000);
+    const hasStarted = !!(classData.teacher_joined_at || classData.started_at);
+    let duration = 0;
+    if (hasStarted) {
+      const endTime = new Date();
+      const startTime = new Date(classData.teacher_joined_at || classData.started_at);
+      duration = Math.max(0, Math.round((endTime - startTime) / 60000));
+    }
 
-    console.log(`[CLASS-END] Final duration for class ${classId}: ${duration} min`);
+    console.log(`[CLASS-END] Final duration for class ${classId}: ${duration} min (hasStarted: ${hasStarted})`);
 
     // 3. Update Class Status (no-op if already 'completed')
     if (!alreadyCompleted) {
@@ -439,8 +442,8 @@ exports.processClassCompletion = async (classId, manualEndByTeacher = false) => 
 
     // 5. Consume Credits
     // Deduct unit IF:
-    // a) Duration meets the threshold
-    // b) OR the teacher manually ended the class (indicates completion)
+    // a) Class was actually started
+    // b) AND duration meets the threshold (or teacher manually ended)
     // c) AND it is NOT a backlog class (Backlog classes never deduct units)
     const threshold = classData.min_class_duration_minutes || 0;
     const isBacklog = !!classData.is_backlog;
@@ -450,13 +453,15 @@ exports.processClassCompletion = async (classId, manualEndByTeacher = false) => 
     }
 
     let unitsDeducted = false;
-    if (!isBacklog && (duration >= threshold || manualEndByTeacher)) {
+    if (!isBacklog && hasStarted && duration >= threshold) {
       // Call the REAL unit-deduction function from liveClassController.
       // It manages its own DB transaction + socket emissions. The threshold /
       // backlog / demo guards inside it are authoritative.
       const { consumeUnitsForClass } = require('./liveClassController');
       await consumeUnitsForClass(classId, classData.batch_id);
       unitsDeducted = true;
+    } else {
+      console.log(`[CLASS-END] Skipping unit deduction for class ${classId} (isBacklog: ${isBacklog}, hasStarted: ${hasStarted}, duration: ${duration}, threshold: ${threshold})`);
     }
 
     await client.query('COMMIT');

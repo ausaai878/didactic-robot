@@ -376,7 +376,7 @@ export default function AssignmentsPage() {
                       <p className="font-bold text-red-800 mb-2">🚫 Access Restricted</p>
                       <p className="text-sm text-red-700 mb-3">You are restricted from this batch, or Contact Us for Help.</p>
                       <button 
-                        onClick={() => window.open('https://wa.me/918595623713?text=' + encodeURIComponent(`Hi, I need help with restricted assignments in batch: ${selectedAssignment.batch_name}`), '_blank')}
+                        onClick={() => window.open('https://wa.me/917650907755?text=' + encodeURIComponent(`Hi, I need help with restricted assignments in batch: ${selectedAssignment.batch_name}`), '_blank')}
                         className="px-6 py-2 bg-red-500 text-white font-bold rounded-lg hover:bg-red-600 transition-colors text-sm">
                         Contact Us for Help
                       </button>
@@ -386,7 +386,7 @@ export default function AssignmentsPage() {
                       <p className="font-bold text-amber-800 mb-2">⏸ Batch On Hold</p>
                       <p className="text-sm text-amber-700 mb-3">Assignments are unavailable while your batch is on hold. Please contact admin to replenish credits.</p>
                       <button 
-                        onClick={() => window.open('https://wa.me/918595623713?text=' + encodeURIComponent(`Hi, I need help with my batch on hold: ${selectedAssignment.batch_name}. I want to unlock assignments.`), '_blank')}
+                        onClick={() => window.open('https://wa.me/917650907755?text=' + encodeURIComponent(`Hi, I need help with my batch on hold: ${selectedAssignment.batch_name}. I want to unlock assignments.`), '_blank')}
                         className="px-6 py-2 bg-amber-500 text-white font-bold rounded-lg hover:bg-amber-600 transition-colors text-sm">
                         Contact Admin to Unlock
                       </button>

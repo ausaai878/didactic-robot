@@ -26,7 +26,7 @@
 
 'use strict';
 
-const { spawn, exec } = require('child_process');
+const { spawn, exec, execSync } = require('child_process');
 const fs   = require('fs');
 const path = require('path');
 const dgram = require('dgram');
@@ -62,10 +62,10 @@ const PART_MIN_SIZE_BYTES = 32 * 1024;
 const DEFER_RESTART_MS = 1_000;
 
 // Small grace period after producer event before considering a restart
-const PRODUCER_SETTLE_MS = 2_000;
+const PRODUCER_SETTLE_MS = 1_000;
 
-// Target recording frame rate for transcoding/layout rendering
-const REC_FPS = 12;
+// Target recording frame rate for transcoding/layout rendering (15 fps gives smooth fluid video)
+const REC_FPS = 15;
 
 // Logger helpers
 const log = (level, msg) => console[level === 'error' ? 'error' : 'log'](msg);
@@ -110,6 +110,7 @@ for (const dir of [RECORDINGS_DIR, RECORDINGS_TMP_DIR, RECORDINGS_PARTS]) {
 const activeSessions = new Map();   // classId → RecordingSession
 const sessionStarting = new Set();  // guard concurrent startRecording calls
 const recentRtpStalls = new Map();  // classId → Set<producerId> (avoid double processing)
+const activeMerges    = new Set();  // classId → currently merging (prevents duplicate merges)
 
 // ─────────────────────────────────────────────────────────────────────────────
 // SDP builder — mediasoup is the sender, ffmpeg is the receiver.
@@ -362,19 +363,27 @@ function getIdealProducers(classId) {
     return bIsTeacher - aIsTeacher;
   });
 
+  const session = activeSessions.get(String(classId));
+  const forceAudioOnly = session && session.noDataRetries >= 3;
+
   let videoProd = [];
 
-  if (screenProducers.length > 0) {
-    // Screen share mode: pull screen share video AND up to 3 cameras to show on the side strip
-    videoProd = [screenProducers[0], ...camProducers.slice(0, 3)];
+  if (forceAudioOnly) {
+    warn(`[REC ${classId}] High no-data retries (${session.noDataRetries}) — forcing audio-only fallback to prevent total recording failure`);
   } else {
-    // Grid mode: Up to 4 cameras.
-    videoProd = camProducers.slice(0, 4);
+    if (screenProducers.length > 0) {
+      // Screen share mode: pull screen share video AND up to 3 cameras to show on the side strip
+      videoProd = [screenProducers[0], ...camProducers.slice(0, 3)];
+    } else {
+      // Grid mode: Up to 4 cameras.
+      videoProd = camProducers.slice(0, 4);
+    }
   }
 
-  // Audio: capture all up to 10. MUST filter out paused audio, 
-  // otherwise ffmpeg's amix filter will block indefinitely waiting for samples.
-  const audioProd = allProd.filter(p => p.kind === 'audio' && !p.isPaused).slice(0, 10);
+  // Audio: capture all up to 10. We include paused audio here to avoid restarting FFmpeg
+  // every time a user mutes/unmutes their microphone. In post-processing, we will use ffprobe
+  // to detect and strip out any audio streams that never sent any packets.
+  const audioProd = allProd.filter(p => p.kind === 'audio').slice(0, 10);
 
   return { videoProd, audioProd, peers };
 }
@@ -382,7 +391,7 @@ function getIdealProducers(classId) {
 // ─────────────────────────────────────────────────────────────────────────────
 // Core: spawn / restart FFmpeg
 // ─────────────────────────────────────────────────────────────────────────────
-function buildFfmpegFilterComplex(streams, tiles, cameraOffPeers, sdpIdx) {
+function buildFfmpegFilterComplex(streams, tiles, cameraOffPeers, sdpIdx, videoOffset = 0) {
   const font = findFont();
   let fc = '';
   let vLabel = '';
@@ -414,7 +423,7 @@ function buildFfmpegFilterComplex(streams, tiles, cameraOffPeers, sdpIdx) {
   const screenTiles = tiles.filter(t => t.isReal && t.source === 'screen');
 
   if (tiles.length === 0 || streams.length === 0) {
-    fc += `color=c=black:s=854x480:r=${REC_FPS}[vout];`;
+    fc += `color=c=black:s=852x480:r=${REC_FPS}[vout];`;
     vLabel = '[vout]';
 
   } else if (screenTiles.length > 0) {
@@ -423,11 +432,11 @@ function buildFfmpegFilterComplex(streams, tiles, cameraOffPeers, sdpIdx) {
     const cameraTiles = tiles.filter(t => t.source === 'cam');
     
     if (cameraTiles.length === 0) {
-      fc += `[${sdpIdx}:v:${screenIdx}]fps=${REC_FPS},scale=854:480:force_original_aspect_ratio=decrease,setsar=1,pad=854:480:(ow-iw)/2:(oh-ih)/2:black[vout];`;
+      fc += `[${sdpIdx}:v:${screenIdx}]tpad=stop_mode=clone:stop=-1,fps=fps=${REC_FPS}:start_time=0,scale=852:480:force_original_aspect_ratio=decrease,setsar=1,pad=852:480:(ow-iw)/2:(oh-ih)/2:black[vout];`;
       vLabel = '[vout]';
     } else {
-      fc += `[${sdpIdx}:v:${screenIdx}]fps=${REC_FPS},scale=640:480:force_original_aspect_ratio=decrease,setsar=1,pad=640:480:(ow-iw)/2:(oh-ih)/2:black[scr_scaled];`;
-      const cW = 214;
+      fc += `[${sdpIdx}:v:${screenIdx}]tpad=stop_mode=clone:stop=-1,fps=fps=${REC_FPS}:start_time=0,scale=640:480:force_original_aspect_ratio=decrease,setsar=1,pad=640:480:(ow-iw)/2:(oh-ih)/2:black[scr_scaled];`;
+      const cW = 212;
       const cH = 160;
       const tCount = Math.min(cameraTiles.length, 3);
       const paddingCount = 3 - tCount;
@@ -448,7 +457,7 @@ function buildFfmpegFilterComplex(streams, tiles, cameraOffPeers, sdpIdx) {
         if (i < tCount) {
           const t = cameraTiles[i];
           if (t.isReal) {
-            fc += `[${sdpIdx}:v:${t.sdpVideoIdx}]fps=${REC_FPS},scale=${cW}:${cH}:force_original_aspect_ratio=decrease,setsar=1,pad=${cW}:${cH}:(ow-iw)/2:(oh-ih)/2:black`;
+            fc += `[${sdpIdx}:v:${t.sdpVideoIdx}]tpad=stop_mode=clone:stop=-1,fps=fps=${REC_FPS}:start_time=0,scale=${cW}:${cH}:force_original_aspect_ratio=decrease,setsar=1,pad=${cW}:${cH}:(ow-iw)/2:(oh-ih)/2:black`;
             fc += drawNameBar('', `[camtile${i}]`, t.name, cW, cH);
           } else {
             fc += cameraOffTile(`[blk${blackIndex++}]`, `[camtile${i}]`, t.name, cW, cH);
@@ -475,11 +484,11 @@ function buildFfmpegFilterComplex(streams, tiles, cameraOffPeers, sdpIdx) {
 
     if (blackTileCount > 0) {
       if (blackTileCount > 1) {
-        fc += `color=c=black:s=854x480:r=${REC_FPS},split=${blackTileCount}`;
+        fc += `color=c=black:s=852x480:r=${REC_FPS},split=${blackTileCount}`;
         for (let i = 0; i < blackTileCount; i++) fc += `[blk${i}]`;
         fc += ';';
       } else {
-        fc += `color=c=black:s=854x480:r=${REC_FPS}[blk0];`;
+        fc += `color=c=black:s=852x480:r=${REC_FPS}[blk0];`;
       }
     }
 
@@ -488,25 +497,27 @@ function buildFfmpegFilterComplex(streams, tiles, cameraOffPeers, sdpIdx) {
     }
 
     function getVideoInput(idx) {
-      return `[${sdpIdx}:v:${idx}]`;
+      const s = videoStreams[idx];
+      const fileIdx = s ? (s.fileStreamIdx !== undefined ? s.fileStreamIdx : idx) : idx;
+      return `[${sdpIdx}:v:${fileIdx}]`;
     }
 
     if (totalGridTiles === 1) {
       const t = tiles[0];
       if (t.isReal) {
-        fc += `${getVideoInput(t.sdpVideoIdx)}fps=${REC_FPS},scale=854:480:force_original_aspect_ratio=decrease,setsar=1,pad=854:480:(ow-iw)/2:(oh-ih)/2:black`;
-        fc += drawNameBar('', '[vout]', t.name, 854, 480);
+        fc += `${getVideoInput(t.sdpVideoIdx)}tpad=stop_mode=clone:stop=-1,fps=fps=${REC_FPS}:start_time=0,scale=852:480:force_original_aspect_ratio=decrease,setsar=1,pad=852:480:(ow-iw)/2:(oh-ih)/2:black`;
+        fc += drawNameBar('', '[vout]', t.name, 852, 480);
       } else {
-        fc += cameraOffTile(`${getBlkInput()}`, '[vout]', t.name, 854, 480);
+        fc += cameraOffTile(`${getBlkInput()}`, '[vout]', t.name, 852, 480);
       }
       vLabel = '[vout]';
 
     } else if (totalGridTiles === 2) {
-      const [cW, cH] = [427, 480];
+      const [cW, cH] = [426, 480];
       for (let i = 0; i < 2; i++) {
         const t = tiles[i];
         if (t.isReal) {
-          fc += `${getVideoInput(t.sdpVideoIdx)}fps=${REC_FPS},scale=${cW}:${cH}:force_original_aspect_ratio=decrease,setsar=1,pad=${cW}:${cH}:(ow-iw)/2:(oh-ih)/2:black`;
+          fc += `${getVideoInput(t.sdpVideoIdx)}tpad=stop_mode=clone:stop=-1,fps=fps=${REC_FPS}:start_time=0,scale=${cW}:${cH}:force_original_aspect_ratio=decrease,setsar=1,pad=${cW}:${cH}:(ow-iw)/2:(oh-ih)/2:black`;
           fc += drawNameBar('', `[tile${i}]`, t.name, cW, cH);
         } else {
           fc += cameraOffTile(`${getBlkInput()}`, `[tile${i}]`, t.name, cW, cH);
@@ -516,12 +527,12 @@ function buildFfmpegFilterComplex(streams, tiles, cameraOffPeers, sdpIdx) {
       vLabel = '[vout]';
 
     } else if (totalGridTiles === 4) {
-      const [cW, cH] = [427, 240];
+      const [cW, cH] = [426, 240];
       for (let i = 0; i < 4; i++) {
         if (i < tCount) {
           const t = tiles[i];
           if (t.isReal) {
-            fc += `${getVideoInput(t.sdpVideoIdx)}fps=${REC_FPS},scale=${cW}:${cH}:force_original_aspect_ratio=decrease,setsar=1,pad=${cW}:${cH}:(ow-iw)/2:(oh-ih)/2:black`;
+            fc += `${getVideoInput(t.sdpVideoIdx)}tpad=stop_mode=clone:stop=-1,fps=fps=${REC_FPS}:start_time=0,scale=${cW}:${cH}:force_original_aspect_ratio=decrease,setsar=1,pad=${cW}:${cH}:(ow-iw)/2:(oh-ih)/2:black`;
             fc += drawNameBar('', `[tile${i}]`, t.name, cW, cH);
           } else {
             fc += cameraOffTile(`${getBlkInput()}`, `[tile${i}]`, t.name, cW, cH);
@@ -539,7 +550,7 @@ function buildFfmpegFilterComplex(streams, tiles, cameraOffPeers, sdpIdx) {
         if (i < tCount) {
           const t = tiles[i];
           if (t.isReal) {
-            fc += `${getVideoInput(t.sdpVideoIdx)}fps=${REC_FPS},scale=${cW}:${cH}:force_original_aspect_ratio=decrease,setsar=1,pad=${cW}:${cH}:(ow-iw)/2:(oh-ih)/2:black`;
+            fc += `${getVideoInput(t.sdpVideoIdx)}tpad=stop_mode=clone:stop=-1,fps=fps=${REC_FPS}:start_time=0,scale=${cW}:${cH}:force_original_aspect_ratio=decrease,setsar=1,pad=${cW}:${cH}:(ow-iw)/2:(oh-ih)/2:black`;
             fc += drawNameBar('', `[tile${i}]`, t.name, cW, cH);
           } else {
             fc += cameraOffTile(`${getBlkInput()}`, `[tile${i}]`, t.name, cW, cH);
@@ -553,31 +564,40 @@ function buildFfmpegFilterComplex(streams, tiles, cameraOffPeers, sdpIdx) {
     }
   }
 
-  fc += `${vLabel}scale=854:480,setsar=1,setpts=PTS-STARTPTS[vout_final];`;
+  const vOffsetStr = videoOffset > 0 ? `+${videoOffset.toFixed(3)}/TB` : '';
+  fc += `${vLabel}scale=852:480,setsar=1,setpts=PTS-STARTPTS${vOffsetStr}[vout_final];`;
   vLabel = '[vout_final]';
 
   if (audioCount > 0) {
     const aMap = [];
-    let asi = 0;
     for (const s of streams) {
       if (s.kind === 'audio') {
-        aMap.push({ label: `[${sdpIdx}:a:${asi++}]`, isScreen: s.source === 'screenAudio' });
+        const fileIdx = s.fileStreamIdx !== undefined ? s.fileStreamIdx : aMap.length;
+        aMap.push({
+          label: `[${sdpIdx}:a:${fileIdx}]`,
+          isScreen: s.source === 'screenAudio',
+          offset: s.startTimeOffset || 0
+        });
       }
     }
     if (audioCount === 1) {
-      fc += `${aMap[0].label}aresample=async=1000:min_hard_comp=0.1,asetpts=PTS-STARTPTS[aout];`;
+      const offsetInMs = Math.max(0, Math.round(aMap[0].offset * 1000));
+      const delayStr = offsetInMs > 0 ? `adelay=${offsetInMs}|${offsetInMs},` : '';
+      fc += `${aMap[0].label}${delayStr}aresample=async=1000:min_hard_comp=0.100000:first_pts=0,aformat=sample_rates=48000:channel_layouts=stereo,dynaudnorm=f=150:g=15,alimiter=level_in=1:level_out=0.95:limit=0.99[aout];`;
       aLabel = '[aout]';
     } else {
       const parts = aMap.map((a, i) => {
-        const vol = a.isScreen ? '0.7' : '1.0';
-        return `${a.label}aresample=async=1000:min_hard_comp=0.1,volume=${vol}[a${i}]`;
+        const vol = a.isScreen ? '1.0' : '0.90';
+        const offsetInMs = Math.max(0, Math.round(a.offset * 1000));
+        const delayStr = offsetInMs > 0 ? `adelay=${offsetInMs}|${offsetInMs},` : '';
+        return `${a.label}${delayStr}aresample=async=1000:min_hard_comp=0.100000:first_pts=0,aformat=sample_rates=48000:channel_layouts=stereo,volume=${vol}[a${i}]`;
       }).join(';');
       const inputs = aMap.map((_, i) => `[a${i}]`).join('');
-      fc += `${parts};${inputs}amix=inputs=${audioCount}:duration=longest:dropout_transition=2:normalize=0,asetpts=PTS-STARTPTS[amixout];`;
+      fc += `${parts};${inputs}amix=inputs=${audioCount}:duration=longest:dropout_transition=0:normalize=0,dynaudnorm=f=150:g=15,alimiter=level_in=1:level_out=0.95:limit=0.99[amixout];`;
       aLabel = '[amixout]';
     }
   } else {
-    fc += `anullsrc=r=48000:cl=stereo,aresample=async=1000:min_hard_comp=0.1,asetpts=PTS-STARTPTS[aout];`;
+    fc += `anullsrc=r=48000:cl=stereo,aresample=async=1000:first_pts=0[aout];`;
     aLabel = '[aout]';
   }
 
@@ -602,6 +622,18 @@ async function _tryStartFfmpeg(classId) {
 
     if (session.pendingLayoutKey === newLayoutKey) {
       if (!session.producerDebounce) {
+        const elapsed = Date.now() - (session.ffmpegStartTime || 0);
+        if (elapsed < MIN_FFMPEG_LIFETIME_MS) {
+          const remaining = MIN_FFMPEG_LIFETIME_MS - elapsed;
+          info(`[REC ${classId}] ⏳ Deferring layout kill (FFmpeg PID ${session.ffmpegPid} only running for ${Math.round(elapsed/1000)}s, minimum is ${MIN_FFMPEG_LIFETIME_MS/1000}s)`);
+          if (session.producerDebounce) clearTimeout(session.producerDebounce);
+          session.producerDebounce = setTimeout(() => {
+            session.producerDebounce = null;
+            _tryStartFfmpeg(classId).catch(console.error);
+          }, Math.max(PRODUCER_SETTLE_MS, remaining));
+          return;
+        }
+
         info(`[REC ${classId}] 🔪 Pausing consumers and killing old FFmpeg PID ${session.ffmpegPid} to apply new layout`);
         for (const c of session.consumers) {
           try { await c.pause(); } catch (_) {}
@@ -641,14 +673,9 @@ async function _tryStartFfmpeg(classId) {
   }
 
   if (session.noDataRetries >= MAX_NODATARETRIES) {
-    error_(`[REC ${classId}] ❌ ${MAX_NODATARETRIES} consecutive failures — stopping recording`);
-    try {
-      await pool.query(
-        `UPDATE class_recordings SET status='failed',ended_at=NOW() WHERE id=$1`,
-        [session.recordingId]
-      );
-    } catch (_) {}
-    _cleanupSession(classId);
+    warn(`[REC ${classId}] ⚠️ ${MAX_NODATARETRIES} consecutive no-data failures. Resetting retries and keeping session active for self-healing.`);
+    session.noDataRetries = 0;
+    session.restartBackoffMs = 30000;
     return;
   }
 
@@ -677,8 +704,67 @@ async function _tryStartFfmpeg(classId) {
   session.consumers       = [];
   session.plainTransports = [];
 
-  const streams = [];
   const activeProducers = mediasoupSvc._msProducers;
+  const hasActiveVideo = videoProd.length > 0;
+  const hasActiveAudio = audioProd.some(p => {
+    const msProd = activeProducers.get(p.producerId);
+    return msProd && !msProd.closed && !p.isPaused;
+  });
+  const hasAnyActiveStream = hasActiveVideo || hasActiveAudio;
+
+  if (!hasAnyActiveStream) {
+    if (session.parts && session.parts.length > 0) {
+      const lastPart = session.parts[session.parts.length - 1];
+      if (lastPart && lastPart.isPlaceholder) {
+        lastPart.endedAt = Date.now();
+        try {
+          const metaPath = lastPart.path.replace('.placeholder', '.json');
+          if (fs.existsSync(metaPath)) {
+            const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+            meta.endedAt = lastPart.endedAt;
+            fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2), 'utf8');
+          }
+        } catch (err) {
+          warn(`[REC ${classId}] Failed to update previous placeholder metadata: ${err.message}`);
+        }
+      }
+    }
+
+    const partTs   = Date.now();
+    const partPath = path.join(RECORDINGS_TMP_DIR, `class${classId}_${partTs}.placeholder`);
+
+    info(`[REC ${classId}] ⏸️ No active unpaused media streams. Creating silent placeholder part.`);
+    const partEntry = {
+      classId: classId,
+      path: partPath,
+      sdp: null,
+      startedAt: Date.now(),
+      endedAt: Date.now() + 1000,
+      inTemp: true,
+      hasData: false,
+      isPlaceholder: true,
+    };
+    session.parts.push(partEntry);
+
+    const metaPath = partPath.replace('.placeholder', '.json');
+    fs.writeFileSync(metaPath, JSON.stringify({
+      classId: String(classId),
+      partTs: partTs,
+      startedAt: partEntry.startedAt,
+      endedAt: partEntry.endedAt,
+      isPlaceholder: true,
+      streams: [],
+      tiles: [],
+      cameraOffPeers: [],
+    }, null, 2), 'utf8');
+
+    fs.writeFileSync(partPath, '', 'utf8');
+
+    return;
+  }
+
+  const streams = [];
+  const activeProducersLocal = mediasoupSvc._msProducers;
 
   for (const prod of videoProd) {
     const msProd = activeProducers.get(prod.producerId);
@@ -748,6 +834,7 @@ async function _tryStartFfmpeg(classId) {
       source: vs.source,
       name:   peer ? peer.name : 'Participant',
       sdpVideoIdx: i,
+      userId: vs.userId,
     });
   }
 
@@ -772,7 +859,7 @@ async function _tryStartFfmpeg(classId) {
     if (camsNeeded > 0) {
       for (const peer of cameraOffPeers) {
         if (camsNeeded <= 0) break;
-        tiles.push({ isReal: false, source: 'cam', name: peer.name, sdpVideoIdx: -1 });
+        tiles.push({ isReal: false, source: 'cam', name: peer.name, sdpVideoIdx: -1, userId: peer.userId });
         camsNeeded--;
       }
     }
@@ -784,8 +871,26 @@ async function _tryStartFfmpeg(classId) {
     if (camsNeeded > 0) {
       for (const peer of cameraOffPeers) {
         if (camsNeeded <= 0) break;
-        tiles.push({ isReal: false, source: 'cam', name: peer.name, sdpVideoIdx: -1 });
+        tiles.push({ isReal: false, source: 'cam', name: peer.name, sdpVideoIdx: -1, userId: peer.userId });
         camsNeeded--;
+      }
+    }
+  }
+
+  // Finalize the previous placeholder part's duration if it exists
+  if (session.parts && session.parts.length > 0) {
+    const lastPart = session.parts[session.parts.length - 1];
+    if (lastPart && lastPart.isPlaceholder) {
+      lastPart.endedAt = Date.now();
+      try {
+        const metaPath = lastPart.path.replace('.placeholder', '.json');
+        if (fs.existsSync(metaPath)) {
+          const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+          meta.endedAt = lastPart.endedAt;
+          fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2), 'utf8');
+        }
+      } catch (err) {
+        warn(`[REC ${classId}] Failed to update previous placeholder metadata: ${err.message}`);
       }
     }
   }
@@ -831,8 +936,13 @@ async function _tryStartFfmpeg(classId) {
     '-loglevel',      'warning',
     '-stats',
     '-protocol_whitelist', 'file,pipe,udp,rtp',
-    '-thread_queue_size', '256',
+    '-use_wallclock_as_timestamps', '1',
+    '-fflags', '+genpts',
+    '-rtbufsize', '15M',
+    '-thread_queue_size', '2048',
     '-threads', '1',
+    '-analyzeduration', '1000000',
+    '-probesize', '1000000',
     '-i', sdpPath
   ];
 
@@ -863,12 +973,34 @@ async function _tryStartFfmpeg(classId) {
   session.ffmpegStartTime = Date.now();
   session.ffmpegPid       = ffmpeg.pid;
 
+  let hasReceivedData = false;
+
+  // Request keyframes periodically until we start receiving data to handle packet loss / slow start
+  const keyFrameTimer = setInterval(async () => {
+    if (session.ffmpegProcess !== ffmpeg || hasReceivedData) {
+      clearInterval(keyFrameTimer);
+      return;
+    }
+    for (const c of session.consumers) {
+      try {
+        if (c.kind === 'video' && !c.closed) {
+          c.requestKeyFrame().catch(() => {});
+        }
+      } catch (_) {}
+    }
+  }, 1000);
+
   setTimeout(async () => {
     if (session.ffmpegProcess !== ffmpeg) return;
     for (const c of session.consumers) {
-      try { await c.resume(); } catch (_) {}
+      try {
+        await c.resume();
+        if (c.kind === 'video' && !c.closed) {
+          c.requestKeyFrame().catch(() => {});
+        }
+      } catch (_) {}
     }
-  }, 1000);
+  }, 50);
 
   partEntry = {
     classId: classId,
@@ -893,7 +1025,6 @@ async function _tryStartFfmpeg(classId) {
     cameraOffPeers: cameraOffPeers,
   }, null, 2), 'utf8');
 
-  let hasReceivedData = false;
   let ffmpegTail = '';
 
   ffmpeg.on('error', err => error_(`[FFmpeg ${classId}] Spawn error: ${err.message}`));
@@ -917,6 +1048,7 @@ async function _tryStartFfmpeg(classId) {
   });
 
   ffmpeg.on('close', code => {
+    clearInterval(keyFrameTimer);
     for (const c of session.consumers) {
       try { c.pause().catch(() => {}); } catch (_) {}
     }
@@ -956,18 +1088,43 @@ async function _tryStartFfmpeg(classId) {
     if (reallyHasData && partEntry.inTemp && fs.existsSync(partEntry.path)) {
       setImmediate(() => _movePartToSsd(partEntry).catch(console.error));
     } else if (!reallyHasData) {
-      try { fs.unlinkSync(partEntry.path); } catch (_) {}
-      try { fs.unlinkSync(partEntry.path.replace('.mkv', '.json')); } catch (_) {}
+      try { if (fs.existsSync(partEntry.path)) fs.unlinkSync(partEntry.path); } catch (_) {}
+      try {
+        const oldJson = partEntry.path.replace('.mkv', '.json');
+        if (fs.existsSync(oldJson)) fs.unlinkSync(oldJson);
+      } catch (_) {}
       if (partEntry.sdp) try { fs.unlinkSync(partEntry.sdp); } catch (_) {}
-      const pos = session.parts.indexOf(partEntry);
-      if (pos !== -1) session.parts.splice(pos, 1);
+
+      // Convert in-memory part entry to placeholder to preserve timeline continuity
+      partEntry.path = partEntry.path.replace('.mkv', '.placeholder');
+      partEntry.isPlaceholder = true;
+      partEntry.hasData = false;
+
+      const metaPath = partEntry.path.replace('.placeholder', '.json');
+      try {
+        fs.writeFileSync(metaPath, JSON.stringify({
+          classId: String(classId),
+          partTs: partEntry.startedAt,
+          startedAt: partEntry.startedAt,
+          endedAt: partEntry.endedAt,
+          isPlaceholder: true,
+          streams: [],
+          tiles: [],
+          cameraOffPeers: [],
+        }, null, 2), 'utf8');
+
+        // Touch the empty placeholder file on disk so the layout transcode processes it
+        fs.writeFileSync(partEntry.path, '', 'utf8');
+      } catch (e) {
+        warn(`[REC ${classId}] Failed to write fallback placeholder: ${e.message}`);
+      }
     }
 
     if (!session.isStopping && !session.pendingRestartTimeout) {
       const isKillForDebounce = session._wasKilledForDebounce;
       session._wasKilledForDebounce = false;
-      const delay = (isKillForDebounce || !reallyHasData) ? 500 : DEFER_RESTART_MS;
-      info(`[FFmpeg ${classId}] ⏰ Restart in ${Math.round(delay/1000)}s (killForDebounce=${isKillForDebounce} hasData=${reallyHasData})`);
+      const delay = isKillForDebounce ? 50 : (!reallyHasData ? 500 : DEFER_RESTART_MS);
+      info(`[FFmpeg ${classId}] ⏰ Restart in ${delay}ms (killForDebounce=${isKillForDebounce} hasData=${reallyHasData})`);
       session.pendingRestartTimeout = setTimeout(() => {
         session.pendingRestartTimeout = null;
         _tryStartFfmpeg(classId).catch(console.error);
@@ -988,12 +1145,37 @@ async function _tryStartFfmpeg(classId) {
   state.setRecording(classId, { recordingId: session.recordingId, filePath: partPath, startedAt: session.startedAt });
 
   const consumerSnap = [...session.consumers];
+  // Request keyframes quickly to start video stream immediately without black screens
   setTimeout(() => {
     if (session.ffmpegProcess !== ffmpeg) return;
     for (const c of consumerSnap) {
       if (c.kind === 'video' && !c.closed) c.requestKeyFrame().catch(() => {});
     }
-  }, 1500);
+  }, 100);
+
+  // Backup request at 600ms in case of startup packet loss
+  setTimeout(() => {
+    if (session.ffmpegProcess !== ffmpeg) return;
+    for (const c of consumerSnap) {
+      if (c.kind === 'video' && !c.closed) c.requestKeyFrame().catch(() => {});
+    }
+  }, 600);
+
+  // Set up periodic keyframe requests to ensure keyframes are received regularly
+  session.keyFrameInterval = setInterval(() => {
+    if (session.ffmpegProcess && session.ffmpegProcess.exitCode === null) {
+      for (const c of session.consumers) {
+        if (c.kind === 'video' && !c.closed) {
+          c.requestKeyFrame().catch(() => {});
+        }
+      }
+    } else {
+      if (session.keyFrameInterval) {
+        clearInterval(session.keyFrameInterval);
+        session.keyFrameInterval = null;
+      }
+    }
+  }, 3000);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1055,7 +1237,7 @@ async function stopRecording(classId, isAutoStop = false) {
         `UPDATE class_recordings SET status='queued', ended_at=NOW() WHERE id=$1 AND status IN ('recording')`,
         [recordingId]
       );
-      info(`[REC ${classId}] 📊 Status → 'queued' (id=${recordingId})`);
+      info(`[REC ${classId}] 📊 Status → 'queued' (id=${recordingId}). Saved on disk for Admin processing or Midnight IST auto-processing.`);
     } catch (e) { error_(`[REC ${classId}] DB status update failed: ${e.message}`); }
   }
 
@@ -1071,6 +1253,81 @@ async function stopRecording(classId, isAutoStop = false) {
   return { ok: true };
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Immediate post-stop merge trigger (non-blocking, fire-and-forget)
+//
+// Called right after stopRecording sets status='queued'. Collects all part
+// files for this classId from both tmp and SSD parts dirs, then kicks off
+// _mergeParts in the background. Uses activeMerges to prevent duplicate runs.
+// ─────────────────────────────────────────────────────────────────────────────
+async function _triggerMergeAfterStop(classId, recordingId) {
+  const key = String(classId);
+
+  if (activeMerges.has(key)) {
+    info(`[REC ${classId}] ⏭️  Merge already in progress — skipping duplicate trigger`);
+    return;
+  }
+
+  // Small delay so FFmpeg has time to flush and close the last MKV file
+  await new Promise(r => setTimeout(r, 4000));
+
+  if (activeMerges.has(key)) {
+    info(`[REC ${classId}] ⏭️  Merge already started during delay — skipping`);
+    return;
+  }
+
+  const findPartsForClass = (dir) => {
+    if (!fs.existsSync(dir)) return [];
+    return fs.readdirSync(dir)
+      .filter(f => f.startsWith(`class${classId}_`) && (f.endsWith('.mkv') || f.endsWith('.placeholder')))
+      .map(f => {
+        const filePath = path.join(dir, f);
+        const stats    = fs.statSync(filePath);
+        const tsMatch  = f.match(/class\d+_(.+)\.(mkv|placeholder)/);
+        const startedAt = tsMatch ? parseInt(tsMatch[1], 10) : stats.mtimeMs;
+        return {
+          classId,
+          path:          filePath,
+          sdp:           filePath.replace(/\.(mkv|placeholder)$/, '.sdp'),
+          startedAt,
+          inTemp:        dir === RECORDINGS_TMP_DIR,
+          hasData:       stats.size >= 2048 || f.endsWith('.placeholder'),
+          isPlaceholder: f.endsWith('.placeholder'),
+        };
+      });
+  };
+
+  const tmpParts = findPartsForClass(RECORDINGS_TMP_DIR);
+  const ssdParts = findPartsForClass(RECORDINGS_PARTS);
+  const allParts = [...tmpParts, ...ssdParts].sort((a, b) => a.startedAt - b.startedAt);
+
+  if (allParts.length === 0) {
+    warn(`[REC ${classId}] ⚠️  No part files found on disk for immediate merge — midnight cron will retry if status remains 'queued'`);
+    return;
+  }
+
+  activeMerges.add(key);
+  info(`[REC ${classId}] 🔗 Immediate post-stop merge started: ${allParts.length} part(s) found`);
+
+  try {
+    await pool.query(
+      `UPDATE class_recordings SET status='processing' WHERE id=$1 AND status='queued'`,
+      [recordingId]
+    );
+    await _mergeParts(classId, recordingId, allParts);
+    info(`[REC ${classId}] ✅ Immediate post-stop merge complete`);
+  } catch (err) {
+    error_(`[REC ${classId}] ❌ Immediate post-stop merge failed: ${err.message}`);
+    // Reset back to 'queued' so midnight cron can retry
+    await pool.query(
+      `UPDATE class_recordings SET status='queued' WHERE id=$1 AND status='processing'`,
+      [recordingId]
+    ).catch(() => {});
+  } finally {
+    activeMerges.delete(key);
+  }
+}
+
 // Manually queue a specific recording by admin or cron
 async function processSpecificRecording(recordingId) {
   try {
@@ -1084,6 +1341,17 @@ async function processSpecificRecording(recordingId) {
     }
 
     const classId = res.rows[0].class_id;
+    const key = String(classId);
+
+    // If the immediate background merge is already in progress for this class, wait for it
+    if (activeMerges.has(key)) {
+      info(`[PROCESS] Class-${classId} merge already in progress — waiting up to 10 min...`);
+      const deadline = Date.now() + 10 * 60 * 1000;
+      while (activeMerges.has(key) && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 5000));
+      }
+      return { message: 'Recording was processed by background merge' };
+    }
 
     // Fetch parts from disk (supports MKV and placeholder files)
     const findParts = (dir) => {
@@ -1111,12 +1379,17 @@ async function processSpecificRecording(recordingId) {
     const allParts = [...tmpParts, ...ssdParts].sort((a, b) => a.startedAt - b.startedAt);
 
     if (allParts.length > 0) {
-      await pool.query(
-        `UPDATE class_recordings SET status='processing' WHERE id=$1`,
-        [recordingId]
-      );
-      await _mergeParts(classId, recordingId, allParts);
-      return { message: 'Recording processing completed' };
+      activeMerges.add(key);
+      try {
+        await pool.query(
+          `UPDATE class_recordings SET status='processing' WHERE id=$1`,
+          [recordingId]
+        );
+        await _mergeParts(classId, recordingId, allParts);
+        return { message: 'Recording processing completed' };
+      } finally {
+        activeMerges.delete(key);
+      }
     } else {
       await pool.query(
         `UPDATE class_recordings SET status='failed', ended_at=NOW() WHERE id=$1`,
@@ -1129,24 +1402,61 @@ async function processSpecificRecording(recordingId) {
   }
 }
 
-// Process all queued recordings (used by midnight cron)
+// Process all queued recordings sequentially (used by 12 AM Midnight IST cron)
 async function processAllQueuedRecordings() {
-  info('🔄 Processing all queued recordings...');
+  info('🔄 [QUEUE] Starting 12:00 AM Midnight IST sequential processing of all queued recordings...');
   try {
     const res = await pool.query(
-      `SELECT id FROM class_recordings WHERE status = 'queued' ORDER BY id ASC`
+      `SELECT id, class_id FROM class_recordings WHERE status = 'queued' ORDER BY id ASC`
     );
+    info(`[QUEUE] Found ${res.rows.length} queued recording(s) to process.`);
+
     for (const row of res.rows) {
       try {
-        info(`[PROCESS QUEUE] Starting sequential processing of recording ${row.id}...`);
-        await processSpecificRecording(row.id);
-        info(`[PROCESS QUEUE] Finished processing recording ${row.id}.`);
+        info(`[QUEUE] 🎬 Processing recording id=${row.id} for class=${row.class_id}...`);
+
+        // 20-minute safety timeout guard per recording to prevent infinite hangs
+        await new Promise(async (resolve, reject) => {
+          const timeoutTimer = setTimeout(() => {
+            reject(new Error(`Recording id=${row.id} processing timed out after 20 minutes`));
+          }, 20 * 60 * 1000);
+
+          try {
+            await processSpecificRecording(row.id);
+            clearTimeout(timeoutTimer);
+            resolve();
+          } catch (err) {
+            clearTimeout(timeoutTimer);
+            reject(err);
+          }
+        });
+
+        info(`[QUEUE] ✅ Finished processing recording id=${row.id}.`);
       } catch (e) {
-        warn(`[PROCESS QUEUE] Failed to process recording ${row.id}: ${e.message}`);
+        warn(`[QUEUE] ⚠️ Recording id=${row.id} processing failed: ${e.message}`);
+        await pool.query(
+          `UPDATE class_recordings SET status='failed', ended_at=NOW() WHERE id=$1 AND status='processing'`,
+          [row.id]
+        ).catch(() => {});
       }
     }
+    info('✅ [QUEUE] All queued recordings processed.');
   } catch (err) {
     error_(`❌ Error processing queued recordings: ${err.message}`);
+  }
+}
+
+// Helper to check if a specific stream in a file contains at least 1 packet
+function hasPackets(filePath, streamSpecifier) {
+  try {
+    const out = execSync(
+      `ffprobe -v quiet -select_streams ${streamSpecifier} -show_entries packet=pts -read_intervals "%+#1" -print_format json "${filePath}"`,
+      { encoding: 'utf8', timeout: 5000 }
+    );
+    const data = JSON.parse(out);
+    return !!(data.packets && data.packets.length > 0);
+  } catch (err) {
+    return false;
   }
 }
 
@@ -1159,23 +1469,30 @@ async function _mergeParts(classId, recordingId, parts) {
     return;
   }
 
-  const validParts = (parts || []).filter(p => {
-    if (!p.path || !fs.existsSync(p.path)) return false;
+  const validParts = (parts || []).map(p => {
+    if (!p.path || !fs.existsSync(p.path)) return null;
     const size = fs.statSync(p.path).size;
-    if (p.isPlaceholder) return true;
+    if (p.isPlaceholder) return p;
     if (size < 2048) {
-      warn(`[REC ${classId}] Discarding tiny part (${size} bytes): ${path.basename(p.path)}`);
-      return false;
+      warn(`[REC ${classId}] Converting tiny part (${size} bytes) to placeholder: ${path.basename(p.path)}`);
+      p.isPlaceholder = true;
+      p.hasData = false;
+      const placeholderPath = p.path.replace(/\.mkv$/, '.placeholder');
+      try {
+        if (fs.existsSync(p.path)) fs.unlinkSync(p.path);
+        fs.writeFileSync(placeholderPath, '', 'utf8');
+        p.path = placeholderPath;
+      } catch (_) {}
     }
-    return true;
-  });
+    return p;
+  }).filter(Boolean);
 
   if (validParts.length === 0) {
     warn(`[REC ${classId}] No valid parts — generating a placeholder silent recording so the file is not lost.`);
     const placeholderPath = path.join(RECORDINGS_DIR, `class${classId}_placeholder_${Date.now()}.mp4`);
     await new Promise((resolve) => {
       exec(
-        `ffmpeg -y -f lavfi -i "color=c=black:s=854x480:r=${REC_FPS},format=yuv420p" ` +
+        `ffmpeg -y -f lavfi -i "color=c=black:s=852x480:r=${REC_FPS},format=yuv420p" ` +
         `-f lavfi -i "anullsrc=r=48000:cl=stereo" ` +
         `-t 5 -c:v libx264 -preset ultrafast -crf 28 -pix_fmt yuv420p ` +
         `-c:a aac -b:a 96k -ar 48000 -ac 2 -movflags +faststart "${placeholderPath}"`,
@@ -1191,11 +1508,11 @@ async function _mergeParts(classId, recordingId, parts) {
       const fileSize = fs.statSync(placeholderPath).size;
       const duration = 5;
       await pool.query(
-        `UPDATE class_recordings SET status='completed', file_path=$1, file_name=$2, file_size=$3, duration=$4, ended_at=NOW() WHERE id=$5`,
+        `UPDATE class_recordings SET status='completed', file_path=$1, file_name=$2, file_size=$3, duration=$4 WHERE id=$5`,
         [placeholderPath, path.basename(placeholderPath), fileSize, duration, recordingId]
       );
     } else {
-      await pool.query(`UPDATE class_recordings SET status='failed',ended_at=NOW() WHERE id=$1`, [recordingId]).catch(() => {});
+      await pool.query(`UPDATE class_recordings SET status='failed', ended_at=COALESCE(ended_at, NOW()) WHERE id=$1`, [recordingId]).catch(() => {});
     }
     return;
   }
@@ -1223,7 +1540,7 @@ async function _mergeParts(classId, recordingId, parts) {
         } catch (_) {}
 
         info(`[REC ${classId}] Transcoding silent placeholder part: ${durSec}s`);
-        const cmd = `ffmpeg -y -f lavfi -i "color=c=black:s=854x480:r=${REC_FPS},format=yuv420p" -f lavfi -i "anullsrc=r=48000:cl=stereo" -t ${durSec} -c:v libx264 -preset ultrafast -crf 28 -pix_fmt yuv420p -c:a aac -b:a 96k -ar 48000 -ac 2 -f mpegts '${processedTsPath}'`;
+        const cmd = `ffmpeg -nostdin -y -f lavfi -i "color=c=black:s=852x480:r=${REC_FPS},format=yuv420p" -f lavfi -i "anullsrc=r=48000:cl=stereo" -t ${durSec} -c:v libx264 -preset ultrafast -crf 28 -pix_fmt yuv420p -c:a aac -b:a 96k -ar 48000 -ac 2 -f mpegts '${processedTsPath}'`;
         await new Promise(resolve => exec(cmd, { timeout: 180000 }, resolve));
         if (fs.existsSync(processedTsPath)) {
           processedParts.push({ path: processedTsPath });
@@ -1234,14 +1551,24 @@ async function _mergeParts(classId, recordingId, parts) {
       // Probe stream presence in the actual recorded MKV file using ffprobe
       let hasVideoInFile = false;
       let hasAudioInFile = false;
+      let actualVideoCount = 0;
+      let actualAudioCount = 0;
+      let videoStreamsInFile = [];
+      let audioStreamsInFile = [];
       try {
         const probe = execSync(
           `ffprobe -v quiet -show_streams -print_format json "${part.path}"`,
           { encoding: 'utf8', timeout: 15000 }
         );
         const fileStreams = JSON.parse(probe).streams || [];
-        hasVideoInFile = fileStreams.some(s => s.codec_type === 'video');
-        hasAudioInFile = fileStreams.some(s => s.codec_type === 'audio');
+        videoStreamsInFile = fileStreams.filter(s => s.codec_type === 'video');
+        audioStreamsInFile = fileStreams.filter(s => s.codec_type === 'audio');
+        actualVideoCount = videoStreamsInFile.length;
+        actualAudioCount = audioStreamsInFile.length;
+
+        hasVideoInFile = actualVideoCount > 0;
+        hasAudioInFile = actualAudioCount > 0;
+        info(`[REC ${classId}] ffprobe stream presence for ${path.basename(part.path)}: video=${actualVideoCount}, audio=${actualAudioCount}`);
       } catch (err) {
         warn(`[REC ${classId}] ffprobe failed for ${path.basename(part.path)}: ${err.message}`);
       }
@@ -1259,21 +1586,80 @@ async function _mergeParts(classId, recordingId, parts) {
         } catch (_) {}
       }
 
+      const activeVideoStreams = [];
+      const activeAudioStreams = [];
+      let videoOffset = 0;
+
       if (meta && meta.streams && meta.streams.length > 0) {
         try {
           // Align metadata list to actual stream presence in the file to prevent ffmpeg filter errors
           let finalStreams = meta.streams || [];
           let finalTiles = meta.tiles || [];
           
-          if (!hasVideoInFile) {
-            finalStreams = finalStreams.filter(s => s.kind !== 'video');
-            finalTiles = finalTiles.map(t => t.isReal ? { ...t, isReal: false, sdpVideoIdx: -1 } : t);
-          }
-          if (!hasAudioInFile) {
-            finalStreams = finalStreams.filter(s => s.kind !== 'audio');
+          const metaVideoStreams = finalStreams.filter(s => s.kind === 'video');
+          const metaAudioStreams = finalStreams.filter(s => s.kind === 'audio');
+
+          // Align video streams by checking presence in MKV file
+          for (let i = 0; i < metaVideoStreams.length; i++) {
+            const vs = metaVideoStreams[i];
+            if (i < actualVideoCount) {
+              vs.fileStreamIdx = i;
+              vs.sdpVideoIdx = activeVideoStreams.length;
+              activeVideoStreams.push(vs);
+            } else {
+              info(`[REC ${classId}] Video stream v:${i} (user: ${vs.userId}) not present in file; treating as Camera Off`);
+            }
           }
 
-          const { fc, vLabel, aLabel } = buildFfmpegFilterComplex(finalStreams, finalTiles, meta.cameraOffPeers || [], 0);
+          // Align tiles with active video streams
+          finalTiles = finalTiles.map(t => {
+            if (t.isReal) {
+              const activeIdx = activeVideoStreams.findIndex(s => s.source === t.source && String(s.userId) === String(t.userId));
+              if (activeIdx !== -1) {
+                return { ...t, sdpVideoIdx: activeIdx };
+              } else {
+                return { ...t, isReal: false, sdpVideoIdx: -1 };
+              }
+            }
+            return t;
+          });
+
+          // Align audio streams by checking presence in MKV file and capturing start times
+          // Align streams relative to the earliest packet timestamp in the container
+          const videoStartVal = videoStreamsInFile.length > 0 ? (parseFloat(videoStreamsInFile[0].start_time) || 0) : null;
+          const audioStarts = [];
+          for (let i = 0; i < Math.min(metaAudioStreams.length, actualAudioCount); i++) {
+            const startVal = parseFloat(audioStreamsInFile[i]?.start_time);
+            if (!isNaN(startVal)) audioStarts.push(startVal);
+          }
+          const allStarts = [
+            ...(videoStartVal !== null ? [videoStartVal] : []),
+            ...audioStarts
+          ];
+          const minStart = allStarts.length > 0 ? Math.min(...allStarts) : 0;
+          videoOffset = videoStartVal !== null ? Math.max(0, videoStartVal - minStart) : 0;
+
+          for (let i = 0; i < metaAudioStreams.length; i++) {
+            const as = metaAudioStreams[i];
+            if (i < actualAudioCount) {
+              as.fileStreamIdx = i;
+              const streamStartTimeStr = audioStreamsInFile[i]?.start_time;
+              const streamStartTime = parseFloat(streamStartTimeStr);
+              const audioStart = isNaN(streamStartTime) ? 0 : streamStartTime;
+              const offset = Math.max(0, audioStart - minStart);
+              as.startTimeOffset = offset;
+              info(`[SYNC INFO] [REC ${classId}] Audio stream a:${i} (user: ${as.userId}) start_time=${audioStart.toFixed(3)}s, min_start=${minStart.toFixed(3)}s. Calculated offset = ${offset.toFixed(3)}s. Applying alignment filter.`);
+              activeAudioStreams.push(as);
+            } else {
+              info(`[REC ${classId}] Audio stream a:${i} not present in file; skipping from mix`);
+            }
+          }
+
+          finalStreams = [...activeVideoStreams, ...activeAudioStreams];
+          hasVideoInFile = activeVideoStreams.length > 0;
+          hasAudioInFile = activeAudioStreams.length > 0;
+
+          const { fc, vLabel, aLabel } = buildFfmpegFilterComplex(finalStreams, finalTiles, meta.cameraOffPeers || [], 0, videoOffset);
           info(`[REC ${classId}] Transcoding raw MKV part ${path.basename(part.path)} with layout (${Math.round(partDuration)}s) | videoStream=${hasVideoInFile} audioStream=${hasAudioInFile}`);
           
           let inputArgs = `-i '${part.path}'`;
@@ -1281,7 +1667,7 @@ async function _mergeParts(classId, recordingId, parts) {
             inputArgs = `-i '${part.path}' -f lavfi -i "anullsrc=r=48000:cl=stereo"`;
           }
 
-          const cmd = `ffmpeg -y -loglevel warning -stats ${inputArgs} -filter_complex "${fc}" -map "${vLabel}" -c:v libx264 -preset ultrafast -crf 28 -pix_fmt yuv420p -map "${aLabel}" -c:a aac -b:a 96k -ar 48000 -ac 2 -t ${partDuration} -f mpegts '${processedTsPath}'`;
+          const cmd = `ffmpeg -nostdin -y -loglevel warning -stats ${inputArgs} -filter_complex "${fc}" -map "${vLabel}" -fps_mode cfr -c:v libx264 -preset ultrafast -crf 28 -pix_fmt yuv420p -map "${aLabel}" -c:a aac -b:a 96k -ar 48000 -ac 2 -max_muxing_queue_size 2048 -t ${partDuration} -f mpegts '${processedTsPath}'`;
           
           await new Promise((resolve, reject) => {
             exec(cmd, { maxBuffer: 50 * 1024 * 1024, timeout: 1800000 }, (err) => {
@@ -1301,15 +1687,34 @@ async function _mergeParts(classId, recordingId, parts) {
       if (!hasTranscoded) {
         info(`[REC ${classId}] Direct fallback transcode for ${path.basename(part.path)} (${Math.round(partDuration)}s) | videoStream=${hasVideoInFile} audioStream=${hasAudioInFile}`);
         let fallbackCmd;
-        if (hasVideoInFile && hasAudioInFile) {
-          fallbackCmd = `ffmpeg -y -i '${part.path}' -vf "setpts=PTS-STARTPTS" -af "aresample=async=1000:min_hard_comp=0.1,asetpts=PTS-STARTPTS" -r ${REC_FPS} -c:v libx264 -preset ultrafast -crf 28 -pix_fmt yuv420p -c:a aac -b:a 96k -ar 48000 -ac 2 -t ${partDuration} -f mpegts '${processedTsPath}'`;
-        } else if (hasAudioInFile) {
-          fallbackCmd = `ffmpeg -y -f lavfi -i "color=c=black:s=854x480:r=${REC_FPS},format=yuv420p" -i '${part.path}' -map 0:v:0 -map 1:a:0 -vf "setpts=PTS-STARTPTS" -af "aresample=async=1000:min_hard_comp=0.1,asetpts=PTS-STARTPTS" -c:v libx264 -preset ultrafast -crf 28 -pix_fmt yuv420p -c:a aac -b:a 96k -ar 48000 -ac 2 -t ${partDuration} -f mpegts '${processedTsPath}'`;
-        } else if (hasVideoInFile) {
-          fallbackCmd = `ffmpeg -y -i '${part.path}' -f lavfi -i "anullsrc=r=48000:cl=stereo" -map 0:v:0 -map 1:a:0 -vf "setpts=PTS-STARTPTS" -af "aresample=async=1000:min_hard_comp=0.1,asetpts=PTS-STARTPTS" -c:v libx264 -preset ultrafast -crf 28 -pix_fmt yuv420p -c:a aac -b:a 96k -ar 48000 -ac 2 -t ${partDuration} -f mpegts '${processedTsPath}'`;
+        const inputs = [`-i '${part.path}'`];
+        let mapVideo = '';
+        let mapAudio = '';
+
+        if (activeVideoStreams.length > 0) {
+          mapVideo = `-map 0:v:${activeVideoStreams[0].fileStreamIdx}`;
         } else {
-          fallbackCmd = `ffmpeg -y -f lavfi -i "color=c=black:s=854x480:r=${REC_FPS},format=yuv420p" -f lavfi -i "anullsrc=r=48000:cl=stereo" -t ${partDuration} -c:v libx264 -preset ultrafast -crf 28 -pix_fmt yuv420p -c:a aac -b:a 96k -ar 48000 -ac 2 -f mpegts '${processedTsPath}'`;
+          inputs.push(`-f lavfi -i "color=c=black:s=852x480:r=${REC_FPS},format=yuv420p"`);
+          mapVideo = `-map 1:v:0`;
         }
+
+        let fallbackAudioFilter = 'aresample=async=1000:min_hard_comp=0.100000:first_pts=0,aformat=sample_rates=48000:channel_layouts=stereo,dynaudnorm=f=150:g=15,alimiter=level_in=1:level_out=0.95:limit=0.99';
+        if (activeAudioStreams.length > 0) {
+          mapAudio = `-map 0:a:${activeAudioStreams[0].fileStreamIdx}`;
+          const offset = activeAudioStreams[0].startTimeOffset || 0;
+          const offsetInMs = Math.max(0, Math.round(offset * 1000));
+          info(`[SYNC INFO] [REC ${classId}] Fallback audio stream 0:a:${activeAudioStreams[0].fileStreamIdx} mapped with calculated offset = ${offset.toFixed(3)}s (${offsetInMs}ms)`);
+          const delayStr = offsetInMs > 0 ? `adelay=${offsetInMs}|${offsetInMs},` : '';
+          fallbackAudioFilter = `${delayStr}aresample=async=1000:min_hard_comp=0.100000:first_pts=0,aformat=sample_rates=48000:channel_layouts=stereo,dynaudnorm=f=150:g=15,alimiter=level_in=1:level_out=0.95:limit=0.99`;
+        } else {
+          inputs.push(`-f lavfi -i "anullsrc=r=48000:cl=stereo"`);
+          const nullsrcIdx = inputs.length - 1;
+          mapAudio = `-map ${nullsrcIdx}:a:0`;
+        }
+
+        const videoOffsetStr = videoOffset > 0 ? `+${videoOffset.toFixed(3)}/TB` : '';
+        fallbackCmd = `ffmpeg -nostdin -y ${inputs.join(' ')} ${mapVideo} -vf "setpts=PTS-STARTPTS${videoOffsetStr},scale=852:480:force_original_aspect_ratio=decrease,setsar=1,pad=852:480:(ow-iw)/2:(oh-ih)/2:black" -fps_mode cfr ${mapAudio} -af "${fallbackAudioFilter}" -r ${REC_FPS} -c:v libx264 -preset ultrafast -crf 28 -pix_fmt yuv420p -c:a aac -b:a 96k -ar 48000 -ac 2 -max_muxing_queue_size 2048 -t ${partDuration} -f mpegts '${processedTsPath}'`;
+        
         await new Promise(resolve => exec(fallbackCmd, { timeout: 600000 }, resolve));
         if (fs.existsSync(processedTsPath)) {
           processedParts.push({ path: processedTsPath });
@@ -1326,12 +1731,12 @@ async function _mergeParts(classId, recordingId, parts) {
       let listPath = null;
 
       if (processedParts.length === 1) {
-        mergeCmd = `ffmpeg -y -i '${processedParts[0].path}' -c copy -movflags +faststart '${finalPath}'`;
+        mergeCmd = `ffmpeg -nostdin -y -i '${processedParts[0].path}' -c copy -movflags +faststart '${finalPath}'`;
       } else {
         listPath = path.join(RECORDINGS_TMP_DIR, `list_${Date.now()}.txt`);
         const listContent = processedParts.map(p => `file '${p.path}'`).join('\n');
         fs.writeFileSync(listPath, listContent, 'utf8');
-        mergeCmd = `ffmpeg -y -f concat -safe 0 -i '${listPath}' -c copy -movflags +faststart '${finalPath}'`;
+        mergeCmd = `ffmpeg -nostdin -y -f concat -safe 0 -i '${listPath}' -c copy -fflags +genpts -movflags +faststart '${finalPath}'`;
       }
 
       info(`[REC ${classId}] Concat cmd: ${mergeCmd}`);
@@ -1385,7 +1790,7 @@ async function _mergeParts(classId, recordingId, parts) {
       info(`[REC ${classId}] 🛠️ Truncating glitched video to ${dbDuration}s...`);
       try {
         await new Promise((res, rej) => {
-          exec(`ffmpeg -y -i "${finalPath}" -t ${dbDuration} -c copy "${fixedPath}"`, (err) => {
+          exec(`ffmpeg -nostdin -y -i "${finalPath}" -t ${dbDuration} -c copy "${fixedPath}"`, (err) => {
             if (err) rej(err);
             else res();
           });
@@ -1402,14 +1807,14 @@ async function _mergeParts(classId, recordingId, parts) {
     }
 
     await pool.query(
-      `UPDATE class_recordings SET status='completed', file_path=$1, file_name=$2, file_size=$3, duration=$4, ended_at=NOW() WHERE id=$5`,
+      `UPDATE class_recordings SET status='completed', file_path=$1, file_name=$2, file_size=$3, duration=$4 WHERE id=$5`,
       [finalPath, path.basename(finalPath), fileSize, duration, recordingId]
     );
     info(`[REC ${classId}] ✅ Merge complete: ${Math.floor(duration/60)}m${duration%60}s | ${(fileSize/1024/1024).toFixed(2)}MB`);
 
   } catch (err) {
     error_(`[REC ${classId}] ❌ Merge failed: ${err.message}`);
-    await pool.query(`UPDATE class_recordings SET status='failed',ended_at=NOW() WHERE id=$1`, [recordingId]).catch(() => {});
+    await pool.query(`UPDATE class_recordings SET status='failed', ended_at=COALESCE(ended_at, NOW()) WHERE id=$1`, [recordingId]).catch(() => {});
   } finally {
     for (const p of validParts) {
       try { if (fs.existsSync(p.path)) fs.unlinkSync(p.path); } catch (_) {}

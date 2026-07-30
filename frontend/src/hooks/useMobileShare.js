@@ -134,9 +134,9 @@ export default function useMobileShare(onTrackReceived, onStopped, onTrackChange
     sock.on('web-registered', () => {
       console.log('[MobileShare] web-registered ack received');
       if (isAndroidApp()) {
-        toast('Waiting for mobile screen capture…', { icon: '📱', duration: 5000 });
+        toast('Waiting for mobile screen capture…', { icon: '📱', duration: 500 });
       } else {
-        toast('Open the Android app and tap "Start Screen Share"', { icon: '📱', duration: 8000 });
+        toast('Open the Android app and tap "Start Screen Share"', { icon: '📱', duration: 500 });
       }
     });
 

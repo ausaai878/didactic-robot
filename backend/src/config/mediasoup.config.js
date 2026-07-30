@@ -7,7 +7,7 @@
 const os = require('os');
 
 const mediaCodecs = [
-  // Opus audio — first for priority; DTX + inband-FEC save bandwidth
+  // Opus audio — first for priority; continuous transmission (usedtx: 0) prevents voice cutoff/clipping
   {
     kind: 'audio',
     mimeType: 'audio/opus',
@@ -15,7 +15,7 @@ const mediaCodecs = [
     channels: 2,
     parameters: {
       useinbandfec: 1, // inband forward error correction
-      usedtx: 1,       // discontinuous transmission (silence suppression)
+      usedtx: 0,       // CRITICAL: Disable DTX (silence suppression) to prevent audio cutoff
     },
   },
   // VP8 — PRIMARY video codec (software libvpx provides robust encoding on all devices)

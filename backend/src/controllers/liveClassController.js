@@ -46,10 +46,11 @@ async function getCompletedClassesCount(batchId, client = pool) {
     JOIN batches b ON lc.batch_id = b.id
     WHERE lc.batch_id = $1 
       AND lc.status = 'completed'
+      AND (lc.started_at IS NOT NULL OR lc.teacher_joined_at IS NOT NULL)
       AND (
         b.min_class_duration_minutes IS NULL 
         OR b.min_class_duration_minutes = 0
-        OR COALESCE(lc.actual_duration_minutes, EXTRACT(EPOCH FROM (COALESCE(lc.ended_at, lc.scheduled_at + (lc.duration * INTERVAL '1 minute')) - COALESCE(lc.started_at, lc.scheduled_at))) / 60) >= b.min_class_duration_minutes
+        OR COALESCE(lc.actual_duration_minutes, EXTRACT(EPOCH FROM (COALESCE(lc.ended_at, NOW()) - COALESCE(lc.started_at, lc.teacher_joined_at))) / 60) >= b.min_class_duration_minutes
       )
   `, [batchId]);
   return parseInt(result.rows[0].count);
@@ -71,6 +72,8 @@ async function autoExpireClasses() {
           actual_duration_minutes = CASE
             WHEN started_at IS NOT NULL AND ended_at IS NULL
             THEN EXTRACT(EPOCH FROM (NOW() - started_at)) / 60
+            WHEN started_at IS NULL AND teacher_joined_at IS NULL
+            THEN 0
             ELSE actual_duration_minutes
           END
       WHERE status IN ('live', 'scheduled')
@@ -181,13 +184,21 @@ async function consumeUnitsForClass(classId, batchId) {
     return;
   }
 
-  // ── Backlog class guard ──────────────────────────────────────────────────
+  // ── Backlog & Unstarted class guard ──────────────────────────────────────
   const classCheckRes = await pool.query(
-    'SELECT is_backlog FROM live_classes WHERE id = $1',
+    'SELECT is_backlog, started_at, teacher_joined_at, actual_duration_minutes FROM live_classes WHERE id = $1',
     [classId]
   );
-  if (classCheckRes.rows[0]?.is_backlog) {
+  if (classCheckRes.rows.length === 0) return;
+  const clsData = classCheckRes.rows[0];
+
+  if (clsData.is_backlog) {
     console.log(`⏭  consumeUnitsForClass SKIPPED — class ${classId} is a backlog class, no unit deduction`);
+    return;
+  }
+
+  if (!clsData.started_at && !clsData.teacher_joined_at) {
+    console.log(`⏭  consumeUnitsForClass SKIPPED — class ${classId} was never started (started_at & teacher_joined_at are NULL), no unit deduction`);
     return;
   }
 
@@ -197,15 +208,18 @@ async function consumeUnitsForClass(classId, batchId) {
   const minDuration = parseInt(batchCheck.rows[0]?.min_class_duration_minutes || 0, 10);
   if (minDuration > 0) {
     const classCheck = await pool.query(
-      `SELECT actual_duration_minutes, started_at, ended_at,
-              EXTRACT(EPOCH FROM (COALESCE(ended_at, NOW()) - COALESCE(started_at, scheduled_at))) / 60 AS computed_minutes
+      `SELECT actual_duration_minutes, started_at, ended_at, teacher_joined_at,
+              CASE 
+                WHEN started_at IS NULL AND teacher_joined_at IS NULL THEN 0
+                ELSE EXTRACT(EPOCH FROM (COALESCE(ended_at, NOW()) - COALESCE(started_at, teacher_joined_at))) / 60 
+              END AS computed_minutes
        FROM live_classes WHERE id = $1`,
       [classId]
     );
     if (classCheck.rows.length > 0) {
       const cls = classCheck.rows[0];
       // Use actual_duration_minutes if set, otherwise compute from timestamps
-      const actualMinutes = parseFloat(cls.actual_duration_minutes || cls.computed_minutes || 0);
+      const actualMinutes = parseFloat(cls.actual_duration_minutes !== null && cls.actual_duration_minutes !== undefined ? cls.actual_duration_minutes : (cls.computed_minutes || 0));
       if (actualMinutes < minDuration) {
         console.log(`⏭  consumeUnitsForClass SKIPPED — class ${classId} ran ${actualMinutes.toFixed(1)} min, threshold is ${minDuration} min`);
         return;

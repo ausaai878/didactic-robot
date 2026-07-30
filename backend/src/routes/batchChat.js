@@ -8,11 +8,17 @@ const upload = require('../middleware/upload');
 // BATCH CHAT ROUTES
 // ============================================
 
+// Get batch members (for @ tagging)
+router.get('/:batchId/members', auth, batchChatController.getBatchMembers);
+
 // Get batch messages (with pagination)
 router.get('/:batchId/messages', auth, batchChatController.getBatchMessages);
 
 // Send message to batch
 router.post('/:batchId/messages', auth, batchChatController.sendMessage);
+
+// Edit message in batch
+router.put('/:batchId/messages/:messageId', auth, batchChatController.editMessage);
 
 // Upload media to batch chat — 50MB max
 router.post('/:batchId/upload', auth, (req, res, next) => {

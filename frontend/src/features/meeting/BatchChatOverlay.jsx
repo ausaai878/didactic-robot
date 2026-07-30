@@ -13,7 +13,8 @@ export default function BatchChatOverlay({ batchId }) {
   const classInfo = useMeetingStore((state) => state.classInfo);
   const { user } = useAuthStore();
 
-  const isPresentationMode = classInfo?.isPresentationMode === true;
+  const targetBatchId = batchId || classInfo?.batch_id || classInfo?.batchId || classInfo?.id;
+  const isEnglishClass = classInfo?.language?.toLowerCase() === 'english';
 
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState('');
@@ -37,180 +38,157 @@ export default function BatchChatOverlay({ batchId }) {
     }
   }, [isChatOpen]);
 
-  // Socket connection lifecycle
+  // Persistent history fetch & socket lifecycle
   useEffect(() => {
-    if (!batchId) return;
+    if (!targetBatchId) return;
 
-    if (isPresentationMode) {
-      // Presentation Mode: Use existing /meeting socket namespace
-      const socket = getMeetingSocket();
-      if (!socket) {
-        console.warn('[BATCH-CHAT-OVERLAY] Meeting socket not connected.');
-        setIsConnected(false);
-        setLoading(false);
-        return;
-      }
+    let isMounted = true;
 
-      socketRef.current = socket;
-      setIsConnected(socket.connected);
-
-      const handleConnect = () => setIsConnected(true);
-      const handleDisconnect = () => setIsConnected(false);
-
-      socket.on('connect', handleConnect);
-      socket.on('disconnect', handleDisconnect);
-
-      // Fetch in-memory room chat history
-      setLoading(true);
-      socket.emit('getMeetingChatHistory', {}, (res) => {
-        setLoading(false);
-        if (res && res.messages) {
-          setMessages(res.messages);
-          setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'instant' }), 50);
-        } else if (res && res.error) {
-          console.error('[MEETING-CHAT] Error getting history:', res.error);
-        }
-      });
-
-      const handleNewMeetingMessage = (msg) => {
-        setMessages((prev) => {
-          if (prev.some(m => String(m.id) === String(msg.id))) return prev;
-          // Replace matching optimistic message if any
-          const pendingIndex = prev.findIndex(m => m._pending && m.message === msg.message && String(m.user_id) === String(msg.user_id));
-          if (pendingIndex !== -1) {
-            const updated = [...prev];
-            updated[pendingIndex] = msg;
-            return updated;
-          }
-          return [...prev, msg];
-        });
-
-        if (!isOpenRef.current) {
-          incrementUnread();
-          if (String(msg.user_id) !== String(user?.id)) {
-            toast(`${msg.user_name}: ${msg.message}`, {
-              icon: '💬',
-              position: 'bottom-left',
-              duration: 3000,
-            });
-          }
-        }
-        setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 50);
-      };
-
-      socket.on('newMeetingChatMessage', handleNewMeetingMessage);
-
-      // Refresh relative timestamps every 60s
-      const tickInterval = setInterval(() => setTick(t => t + 1), 60000);
-
-      return () => {
-        clearInterval(tickInterval);
-        socket.off('connect', handleConnect);
-        socket.off('disconnect', handleDisconnect);
-        socket.off('newMeetingChatMessage', handleNewMeetingMessage);
-        socketRef.current = null;
-      };
-    } else {
-      // Normal persistent chat socket setup
-      const socketUrl = import.meta.env.VITE_API_URL?.replace('/api', '') || 'http://localhost:5001';
-      const socket = io(socketUrl, {
-        transports: ['websocket', 'polling'],
-        reconnectionDelay: 1000,
-        reconnectionAttempts: 10,
-      });
-      socketRef.current = socket;
-
-      socket.on('connect', () => {
-        console.log('[BATCH-CHAT-OVERLAY] Connected to batch chat:', socket.id);
-        setIsConnected(true);
-        if (user?.id) {
-          socket.emit('register-user', user.id);
-        }
-        socket.emit('join-batch-chat', String(batchId));
-      });
-
-      socket.on('disconnect', () => {
-        setIsConnected(false);
-      });
-
-      socket.on('batch-history', (data) => {
-        if (String(data.batchId) === String(batchId)) {
-          setMessages(data.messages || []);
+    // 1. Fetch persistent chat history from API on mount
+    setLoading(true);
+    api.get(`/batch-chat/${targetBatchId}/messages`)
+      .then((res) => {
+        if (isMounted && res.data && res.data.messages) {
+          setMessages(res.data.messages);
           setLoading(false);
           setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'instant' }), 50);
         }
+      })
+      .catch((err) => {
+        console.warn('[BATCH-CHAT-OVERLAY] Initial API fetch error:', err.message);
+        if (isMounted) setLoading(false);
       });
 
-      socket.on('new-batch-message', (data) => {
-        const msg = data.message ?? data;
+    // 2. Setup socket for real-time updates
+    const socketUrl = import.meta.env.VITE_API_URL?.replace('/api', '') || 'http://localhost:5001';
+    const socket = io(socketUrl, {
+      transports: ['websocket', 'polling'],
+      reconnectionDelay: 1000,
+      reconnectionAttempts: 10,
+    });
+    socketRef.current = socket;
+
+    socket.on('connect', () => {
+      console.log('[BATCH-CHAT-OVERLAY] Connected to batch chat:', socket.id);
+      setIsConnected(true);
+      if (user?.id) {
+        socket.emit('register-user', user.id);
+      }
+      socket.emit('join-batch-chat', String(targetBatchId));
+    });
+
+    socket.on('disconnect', () => {
+      setIsConnected(false);
+    });
+
+    socket.on('batch-history', (data) => {
+      if (String(data.batchId) === String(targetBatchId) && Array.isArray(data.messages)) {
         setMessages((prev) => {
-          if (prev.some(m => String(m.id) === String(msg.id))) return prev;
-          return [...prev, msg];
-        });
-
-        if (!isOpenRef.current) {
-          incrementUnread();
-          if (String(msg.user_id) !== String(user?.id)) {
-            toast(`${msg.user_name}: ${msg.message || 'Sent an attachment'}`, {
-              icon: '💬',
-              position: 'bottom-left',
-              duration: 3000,
-            });
+          const map = new Map(prev.map(m => [String(m.id), m]));
+          for (const m of data.messages) {
+            map.set(String(m.id), m);
           }
-        }
-        setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 50);
-      });
-
-      socket.on('user-typing-batch', (data) => {
-        if (String(data.userId) !== String(user?.id)) {
-          setTypingUsers((prev) => new Set(prev).add(data.userName));
-          setTimeout(() => {
-            setTypingUsers((prev) => {
-              const s = new Set(prev);
-              s.delete(data.userName);
-              return s;
-            });
-          }, 3000);
-        }
-      });
-
-      const tickInterval = setInterval(() => setTick(t => t + 1), 60000);
-
-      return () => {
-        clearInterval(tickInterval);
-        socket.emit('leave-batch-chat', batchId);
-        socket.disconnect();
-        socketRef.current = null;
-      };
-    }
-  }, [batchId, user?.id, incrementUnread, isPresentationMode]);
-
-  const handleRefreshHistory = useCallback(() => {
-    if (!socketRef.current) return;
-    
-    if (isPresentationMode) {
-      setLoading(true);
-      socketRef.current.emit('getMeetingChatHistory', {}, (res) => {
+          return Array.from(map.values()).sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+        });
         setLoading(false);
-        if (res && res.messages) {
-          setMessages(res.messages);
+        setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'instant' }), 50);
+      }
+    });
+
+    const handleNewMessage = (data) => {
+      const msg = data.message ?? data;
+      if (!msg || !msg.id) return;
+
+      setMessages((prev) => {
+        if (prev.some(m => String(m.id) === String(msg.id))) return prev;
+        const pendingIndex = prev.findIndex(m => m._pending && m.message === msg.message && String(m.user_id) === String(msg.user_id));
+        if (pendingIndex !== -1) {
+          const updated = [...prev];
+          updated[pendingIndex] = msg;
+          return updated;
+        }
+        return [...prev, msg];
+      });
+
+      if (!isOpenRef.current) {
+        incrementUnread();
+        if (String(msg.user_id) !== String(user?.id)) {
+          toast(`${msg.user_name}: ${msg.message || 'Sent an attachment'}`, {
+            icon: '💬',
+            position: 'bottom-left',
+            duration: 3000,
+          });
+        }
+      }
+      setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 50);
+    };
+
+    socket.on('new-batch-message', handleNewMessage);
+
+    // Also listen to meeting socket for cross-namespace sync & fetch meeting history
+    const meetingSocket = getMeetingSocket();
+    if (meetingSocket) {
+      meetingSocket.on('newMeetingChatMessage', handleNewMessage);
+      meetingSocket.emit('getMeetingChatHistory', {}, (res) => {
+        if (isMounted && res && Array.isArray(res.messages)) {
+          setMessages((prev) => {
+            const map = new Map(prev.map(m => [String(m.id), m]));
+            for (const m of res.messages) {
+              map.set(String(m.id), m);
+            }
+            return Array.from(map.values()).sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+          });
           setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'instant' }), 50);
         }
       });
-    } else {
-      if (socketRef.current.connected) {
-        setLoading(true);
-        socketRef.current.emit('get-batch-history', { batchId: String(batchId), limit: 150 });
-      }
     }
-  }, [batchId, isPresentationMode]);
+
+    socket.on('batch-message-edited', (data) => {
+      const updatedMsg = data.message || data;
+      setMessages((prev) => prev.map(m => String(m.id) === String(updatedMsg.id) ? updatedMsg : m));
+    });
+
+    socket.on('user-mentioned', (data) => {
+      if (String(data.batchId) === String(targetBatchId)) {
+        toast(`🔔 ${data.senderName} tagged you: "${data.message.slice(0, 50)}"`, {
+          position: 'bottom-left',
+          duration: 4000,
+        });
+      }
+    });
+
+    socket.on('user-typing-batch', (data) => {
+      if (String(data.userId) !== String(user?.id)) {
+        setTypingUsers((prev) => new Set(prev).add(data.userName));
+        setTimeout(() => {
+          setTypingUsers((prev) => {
+            const s = new Set(prev);
+            s.delete(data.userName);
+            return s;
+          });
+        }, 3000);
+      }
+    });
+
+    const tickInterval = setInterval(() => setTick(t => t + 1), 60000);
+
+    return () => {
+      isMounted = false;
+      clearInterval(tickInterval);
+      if (meetingSocket) {
+        meetingSocket.off('newMeetingChatMessage', handleNewMessage);
+      }
+      socket.emit('leave-batch-chat', targetBatchId);
+      socket.disconnect();
+      socketRef.current = null;
+    };
+  }, [targetBatchId, user?.id, incrementUnread]);
 
   const handleTyping = () => {
-    if (isPresentationMode) return; // Typing indicators not used for English live class room chat
-    if (!isTyping && user?.id) {
+    if (!isTyping && user?.id && targetBatchId) {
       setIsTyping(true);
       socketRef.current?.emit('batch-typing', {
-        batchId,
+        batchId: targetBatchId,
         userId: user.id,
         userName: user.name,
       });
@@ -223,7 +201,7 @@ export default function BatchChatOverlay({ batchId }) {
 
   const sendMessage = async (e) => {
     e.preventDefault();
-    if (!input.trim() || sending) return;
+    if (!input.trim() || sending || !targetBatchId) return;
 
     const text = input.trim();
     setInput('');
@@ -242,45 +220,29 @@ export default function BatchChatOverlay({ batchId }) {
     setMessages(prev => [...prev, optimisticMsg]);
     setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 50);
 
-    if (isPresentationMode) {
-      if (socketRef.current) {
-        socketRef.current.emit('sendMeetingChatMessage', { message: text }, (res) => {
-          if (res && res.error) {
-            toast.error('Failed to send message: ' + res.error);
-            setMessages(prev => prev.filter(m => m.id !== optimisticMsg.id));
-            setInput(text);
-          }
-        });
-      } else {
-        toast.error('Not connected to meeting chat');
-        setMessages(prev => prev.filter(m => m.id !== optimisticMsg.id));
-        setInput(text);
-      }
-    } else {
-      setSending(true);
-      try {
-        const response = await api.post(`/batch-chat/${batchId}/messages`, { message: text });
-        const realMsg = response.data.message;
+    setSending(true);
+    try {
+      const response = await api.post(`/batch-chat/${targetBatchId}/messages`, { message: text });
+      const realMsg = response.data.message;
 
-        setMessages(prev => prev.map(m => m.id === optimisticMsg.id ? realMsg : m));
+      setMessages(prev => prev.map(m => m.id === optimisticMsg.id ? realMsg : m));
 
-        socketRef.current?.emit('send-batch-message', {
-          batchId,
-          message: realMsg,
-        });
-      } catch (err) {
-        console.error(err);
-        setMessages(prev => prev.filter(m => m.id !== optimisticMsg.id));
-        setInput(text);
-        toast.error('Failed to send message');
-      } finally {
-        setSending(false);
-      }
+      socketRef.current?.emit('send-batch-message', {
+        batchId: targetBatchId,
+        message: realMsg,
+      });
+    } catch (err) {
+      console.error(err);
+      setMessages(prev => prev.filter(m => m.id !== optimisticMsg.id));
+      setInput(text);
+      toast.error('Failed to send message');
+    } finally {
+      setSending(false);
     }
   };
 
   const handleFileUpload = async (e) => {
-    if (isPresentationMode) return; // File uploads not supported in English live class chat
+    if (isEnglishClass) return; // File uploads not supported in English live class chat
     const file = e.target.files[0];
     if (!file) return;
 
@@ -327,16 +289,62 @@ export default function BatchChatOverlay({ batchId }) {
     }
   };
 
+  const [editingId, setEditingId] = useState(null);
+  const [editText, setEditText] = useState('');
+
+  const handleStartEdit = (msg) => {
+    const msgAgeMs = Date.now() - new Date(msg.created_at || Date.now()).getTime();
+    const isAdmin = user?.role === 'admin' || user?.role === 'sub_admin';
+    if (!isAdmin && msgAgeMs > 15 * 60 * 1000) {
+      toast.error('Messages can only be edited within 15 minutes of sending');
+      return;
+    }
+    setEditingId(msg.id);
+    setEditText(msg.message || '');
+  };
+
+  const handleSaveEdit = async (messageId) => {
+    if (!editText.trim()) return;
+    try {
+      const response = await api.put(`/batch-chat/${batchId}/messages/${messageId}`, {
+        message: editText.trim(),
+      });
+      const updatedMsg = response.data.message;
+
+      setMessages((prev) => prev.map((m) => (m.id === messageId ? updatedMsg : m)));
+      setEditingId(null);
+      setEditText('');
+
+      socketRef.current?.emit('edit-batch-message', {
+        batchId,
+        message: updatedMsg,
+      });
+
+      toast.success('Message updated');
+    } catch (err) {
+      console.error(err);
+      toast.error(err.response?.data?.error || 'Failed to update message');
+    }
+  };
+
   const handleDeleteMessage = async (messageId) => {
-    if (isPresentationMode) return; // Delete option is hidden, return early
+    const msg = messages.find(m => String(m.id) === String(messageId));
+    if (msg) {
+      const msgAgeMs = Date.now() - new Date(msg.created_at || Date.now()).getTime();
+      const isAdmin = user?.role === 'admin' || user?.role === 'sub_admin';
+      if (!isAdmin && msgAgeMs > 15 * 60 * 1000) {
+        toast.error('Messages can only be deleted within 15 minutes of sending');
+        return;
+      }
+    }
     if (!confirm('Delete this message?')) return;
     try {
       await api.delete(`/batch-chat/${batchId}/messages/${messageId}`);
-      setMessages((prev) => prev.filter((m) => m.id !== messageId));
+      setMessages((prev) => prev.filter((m) => String(m.id) !== String(messageId)));
       toast.success('Message deleted');
     } catch (err) {
       console.error(err);
-      toast.error('Failed to delete message');
+      toast.error(err.response?.data?.error || 'Failed to delete message');
     }
   };
 
@@ -392,19 +400,6 @@ export default function BatchChatOverlay({ batchId }) {
         </div>
         <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
           <button
-            onClick={handleRefreshHistory}
-            title="Refresh chat history"
-            style={{
-              background: 'none', border: 'none', cursor: 'pointer',
-              color: 'var(--meet-text-muted)', fontSize: '14px', padding: '4px 6px',
-              borderRadius: '6px', transition: 'background 0.15s',
-            }}
-            onMouseOver={e => e.currentTarget.style.background = 'rgba(255,255,255,0.08)'}
-            onMouseOut={e => e.currentTarget.style.background = 'none'}
-          >
-            ↻
-          </button>
-          <button
             className="meet-panel-close"
             data-testid="close-chat-btn"
             onClick={() => setChatOpen(false)}
@@ -432,6 +427,12 @@ export default function BatchChatOverlay({ batchId }) {
 
         {messages.map((msg, i) => {
           const isOwn = String(msg.user_id) === String(user?.id);
+          const isEditing = editingId === msg.id;
+          const msgAgeMs = Date.now() - new Date(msg.created_at || Date.now()).getTime();
+          const isWithin15Mins = msgAgeMs <= 15 * 60 * 1000;
+          const isAdmin = user?.role === 'admin' || user?.role === 'sub_admin';
+          const canModify = isAdmin || (isOwn && isWithin15Mins);
+
           return (
             <div key={msg.id || i} className={`meet-chat-msg ${isOwn ? 'own' : ''}`}
               style={{ opacity: msg._pending ? 0.65 : 1 }}>
@@ -443,45 +444,77 @@ export default function BatchChatOverlay({ batchId }) {
               </div>
 
               <div className="meet-chat-text">
-                {msg.message && <p style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{msg.message}</p>}
-
-                {msg.media_url && (
-                  <div className="meet-chat-media">
-                    {msg.media_type === 'image' ? (
-                      <img
-                        src={`${getBaseUrl()}${msg.media_url}`}
-                        alt="attachment"
-                        style={{ maxHeight: '180px', width: 'auto', display: 'block', cursor: 'pointer' }}
-                        onClick={() => window.open(`${getBaseUrl()}${msg.media_url}`, '_blank')}
-                      />
-                    ) : msg.media_type === 'video' ? (
-                      <video
-                        src={`${getBaseUrl()}${msg.media_url}`}
-                        controls
-                        style={{ maxHeight: '180px', width: '100%' }}
-                      />
-                    ) : (
-                      <a
-                        href={`${getBaseUrl()}${msg.media_url}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="meet-chat-file"
-                      >
-                        <span>📁</span>
-                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '160px' }}>{msg.media_name || 'File'}</span>
-                      </a>
-                    )}
+                {isEditing ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: '180px' }}>
+                    <input
+                      type="text"
+                      value={editText}
+                      onChange={(e) => setEditText(e.target.value)}
+                      style={{ padding: '4px 8px', fontSize: '12px', background: '#1e293b', color: '#fff', border: '1px solid #475569', borderRadius: '4px' }}
+                      autoFocus
+                    />
+                    <div style={{ display: 'flex', gap: '6px', justifyContent: 'flex-end' }}>
+                      <button onClick={() => setEditingId(null)} style={{ fontSize: '10px', color: '#94a3b8', background: 'none', border: 'none', cursor: 'pointer' }}>Cancel</button>
+                      <button onClick={() => handleSaveEdit(msg.id)} style={{ fontSize: '10px', color: '#fff', background: '#2563eb', border: 'none', borderRadius: '3px', padding: '2px 8px', cursor: 'pointer' }}>Save</button>
+                    </div>
                   </div>
+                ) : (
+                  <>
+                    {msg.message && <p style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{msg.message}</p>}
+
+                    {msg.media_url && (
+                      <div className="meet-chat-media">
+                        {msg.media_type === 'image' ? (
+                          <img
+                            src={`${getBaseUrl()}${msg.media_url}`}
+                            alt="attachment"
+                            style={{ maxHeight: '180px', width: 'auto', display: 'block', cursor: 'pointer' }}
+                            onClick={() => window.open(`${getBaseUrl()}${msg.media_url}`, '_blank')}
+                          />
+                        ) : msg.media_type === 'video' ? (
+                          <video
+                            src={`${getBaseUrl()}${msg.media_url}`}
+                            controls
+                            style={{ maxHeight: '180px', width: '100%' }}
+                          />
+                        ) : (
+                          <a
+                            href={`${getBaseUrl()}${msg.media_url}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="meet-chat-file"
+                          >
+                            <span>📁</span>
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '160px' }}>{msg.media_name || 'File'}</span>
+                          </a>
+                        )}
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
 
-              {isOwn && !msg._pending && !isPresentationMode && (
-                <button
-                  onClick={() => handleDeleteMessage(msg.id)}
-                  style={{ fontSize: '9px', color: '#f87171', background: 'none', border: 'none', cursor: 'pointer', alignSelf: 'flex-end', padding: '2px 0', marginTop: '2px' }}
-                >
-                  Delete
-                </button>
+              {msg.is_edited && (
+                <span style={{ fontSize: '9px', color: 'var(--meet-text-muted)', fontStyle: 'italic', display: 'block', marginTop: '2px' }}>
+                  (edited)
+                </span>
+              )}
+
+              {canModify && !msg._pending && (
+                <div style={{ display: 'flex', gap: '8px', alignSelf: 'flex-end', marginTop: '2px' }}>
+                  <button
+                    onClick={() => handleStartEdit(msg)}
+                    style={{ fontSize: '10px', color: '#60a5fa', background: 'none', border: 'none', cursor: 'pointer', padding: '0' }}
+                  >
+                    Edit
+                  </button>
+                  <button
+                    onClick={() => handleDeleteMessage(msg.id)}
+                    style={{ fontSize: '10px', color: '#f87171', background: 'none', border: 'none', cursor: 'pointer', padding: '0' }}
+                  >
+                    Delete
+                  </button>
+                </div>
               )}
             </div>
           );
@@ -521,7 +554,7 @@ export default function BatchChatOverlay({ batchId }) {
           style={{ display: 'none' }}
           accept="image/*,video/*,.pdf,.doc,.docx,.txt"
         />
-        {!isPresentationMode && (
+        {!isEnglishClass && (
           <button
             type="button"
             className="meet-chat-attach"

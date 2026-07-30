@@ -191,7 +191,7 @@ class ScreenStreamService : Service() {
                 // Acquire CPU WakeLock and WifiLock to keep streaming alive in background/doze mode
                 if (wakeLock == null) {
                     val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "EduSuite:ScreenStreamKeepAlive")
+                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "QueenAxe:ScreenStreamKeepAlive")
                     try {
                         wakeLock?.acquire()
                         Log.d(TAG, "ScreenStream WakeLock acquired")
@@ -203,10 +203,10 @@ class ScreenStreamService : Service() {
                     val wm = getSystemService(Context.WIFI_SERVICE) as WifiManager
                     try {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "EduSuite:ScreenStreamWifiKeepAlive")
+                            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "QueenAxe:ScreenStreamWifiKeepAlive")
                         } else {
                             @Suppress("DEPRECATION")
-                            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "EduSuite:ScreenStreamWifiKeepAlive")
+                            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "QueenAxe:ScreenStreamWifiKeepAlive")
                         }
                         wifiLock?.acquire()
                         Log.d(TAG, "ScreenStream WifiLock acquired")
@@ -400,7 +400,7 @@ class ScreenStreamService : Service() {
 
             var width = realMetrics.widthPixels
             var height = realMetrics.heightPixels
-            val fps = 30
+            val fps = 15
 
             // Ensure high quality but cap maximum dimension at 1280 to save bandwidth
             val maxDim = 1280
@@ -479,8 +479,8 @@ class ScreenStreamService : Service() {
             audioSource = peerConnectionFactory?.createAudioSource(audioConstraints)
             localAudioTrack = peerConnectionFactory?.createAudioTrack("audio", audioSource)
             
-            // Set initial mic state — always enable native track to bypass Android background mic start blocks
-            localAudioTrack?.setEnabled(true)
+            // Set initial mic state — keep native track state synchronized
+            localAudioTrack?.setEnabled(isMicOnState)
 
             isRunning = true
             Log.d(TAG, "WebRTC sources and tracks initialized — connecting socket")
@@ -598,10 +598,10 @@ class ScreenStreamService : Service() {
                                 if (sender.track()?.kind() == "video") {
                                     val parameters = sender.parameters
                                     if (parameters.encodings.isNotEmpty()) {
-                                        parameters.encodings[0].maxBitrateBps = 3_000_000 // 3 Mbps
-                                        parameters.encodings[0].minBitrateBps = 500_000   // 500 Kbps
+                                        parameters.encodings[0].maxBitrateBps = 1_500_000 // 1.5 Mbps limit
+                                        parameters.encodings[0].minBitrateBps = 300_000   // 300 Kbps min
                                         sender.parameters = parameters
-                                        Log.d(TAG, "Successfully set video sender parameters (max=3Mbps)")
+                                        Log.d(TAG, "Successfully set video sender parameters (max=1.5Mbps)")
                                     }
                                 }
                             }
@@ -791,7 +791,9 @@ class ScreenStreamService : Service() {
                         } else {
                             "Your microphone was muted by the host"
                         }
-                        android.widget.Toast.makeText(this@ScreenStreamService, toastText, android.widget.Toast.LENGTH_LONG).show()
+                        val toast = android.widget.Toast.makeText(this@ScreenStreamService, toastText, android.widget.Toast.LENGTH_SHORT)
+                        toast.show()
+                        mainHandler.postDelayed({ toast.cancel() }, 500)
                     }
                 } catch (e: Exception) {
                     Log.e(TAG, "Error in forcedMute handler", e)
@@ -812,10 +814,7 @@ class ScreenStreamService : Service() {
 
     fun updateAudioState(isOn: Boolean) {
         isMicOnState = isOn
-        // CRITICAL: Do NOT disable native localAudioTrack in the background, as Android OS
-        // blocks background microphone recording starts. We keep it permanently enabled,
-        // and handle muting entirely by pausing/resuming the WebRTC producer in JavaScript.
-        // localAudioTrack?.setEnabled(isOn)
+        localAudioTrack?.setEnabled(isOn)
         mainHandler.post {
             micButton?.apply {
                 setImageResource(if (isOn) R.drawable.ic_mic_on else R.drawable.ic_mic_off)
@@ -918,11 +917,13 @@ class ScreenStreamService : Service() {
                     layoutParams = lp
                     setOnClickListener {
                         if (isMuteCooldownActive) {
-                            android.widget.Toast.makeText(
+                            val toast = android.widget.Toast.makeText(
                                 this@ScreenStreamService,
                                 "Mute cooldown active. Please wait.",
                                 android.widget.Toast.LENGTH_SHORT
-                            ).show()
+                            )
+                            toast.show()
+                            mainHandler.postDelayed({ toast.cancel() }, 500)
                             return@setOnClickListener
                         }
                         val nextState = !isMicOnState

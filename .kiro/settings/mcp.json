@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "/home/cinnamon/AI-Workspace/Obsidian/Projects/lms_code_new",
+        "/home/cinnamon/AI-Workspace/projects/lms_code_new"
+      ],
+      "disabled": false,
+      "autoApprove": [
+        "read_file",
+        "list_directory",
+        "search_files"
+      ]
+    }
+  }
+}

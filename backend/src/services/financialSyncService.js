@@ -140,13 +140,13 @@ async function syncStudentFinancials(client, batchId, userId) {
     // 1. Recompute from ledger
     const financials = await recomputeStudentFinancials(db, batchId, userId);
     
-    // 2. Recompute used_units from completed classes in batch.
+    // 2. Recompute used_units from the actual credit deduction records (Source of Truth)
     const completedRes = await db.query(`
       SELECT COUNT(*) 
-      FROM live_classes lc
-      WHERE lc.batch_id = $1 
-        AND lc.status = 'completed'
-    `, [batchId]);
+      FROM class_unit_consumption cuc
+      JOIN batch_students bs ON cuc.batch_student_id = bs.id
+      WHERE bs.batch_id = $1 AND bs.student_id = $2
+    `, [batchId, userId]);
     
     const usedUnits = parseInt(completedRes.rows[0].count) || 0;
     const remainingUnits = Math.max(0, (financials.granted_units || 0) - usedUnits);
@@ -226,13 +226,13 @@ async function recordPayment(params, client) {
   } = params;
   
   const shouldRelease = !client;
-  const dbClient = client || await pool.connect();
+  const db = client || await pool.connect();
   
   try {
-    if (!client) await dbClient.query('BEGIN');
+    if (!client) await db.query('BEGIN');
     
     // Get batch details
-    const batchRes = await dbClient.query(
+    const batchRes = await db.query(
       'SELECT price, total_classes FROM batches WHERE id = $1',
       [batch_id]
     );
@@ -259,7 +259,7 @@ async function recordPayment(params, client) {
     }
     
     // Insert payment record
-    const paymentRes = await dbClient.query(
+    const paymentRes = await db.query(
       `INSERT INTO payments (
         user_id, batch_id, course_id, enrollment_id,
         amount, payment_method, payment_status, transaction_id,
@@ -286,10 +286,10 @@ async function recordPayment(params, client) {
     );
     
     // Sync batch_students with recomputed totals
-    const batchStudent = await syncStudentFinancials(dbClient, batch_id, user_id);
+    const batchStudent = await syncStudentFinancials(db, batch_id, user_id);
     
     // Update payment record with cumulative totals (for audit trail)
-    await dbClient.query(
+    await db.query(
       `UPDATE payments SET
          paid_amount = $1,
          due_amount  = $2
@@ -297,17 +297,17 @@ async function recordPayment(params, client) {
       [batchStudent.paid_amount, batchStudent.due_amount, paymentRes.rows[0].id]
     );
     
-    if (!client) await dbClient.query('COMMIT');
+    if (!client) await db.query('COMMIT');
     
     return {
       payment: paymentRes.rows[0],
       batch_student: batchStudent,
     };
   } catch (error) {
-    if (!client) await dbClient.query('ROLLBACK');
+    if (!client) await db.query('ROLLBACK');
     throw error;
   } finally {
-    if (shouldRelease) dbClient.release();
+    if (shouldRelease) db.release();
   }
 }
 
@@ -356,7 +356,7 @@ async function processRefund(params, client) {
     );
     
     // If partial refund, create a new payment record for the remaining amount
-    // (This is handled by Cashfree; we just need to sync)
+    // (This is handled by Razorpay; we just need to sync)
     
     // Sync batch_students with recalculated totals
     const batchStudent = await syncStudentFinancials(db, batch_id || originalPayment.batch_id, user_id || originalPayment.user_id);
@@ -379,7 +379,7 @@ async function processRefund(params, client) {
 /**
  * Generate idempotency key for preventing duplicate payments.
  * 
- * @param {string} transactionId - Cashfree payment ID or manual reference
+ * @param {string} transactionId - Razorpay payment ID or manual reference
  * @returns {string} - Hashed idempotency key
  */
 function generateIdempotencyKey(transactionId) {

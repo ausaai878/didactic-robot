@@ -31,7 +31,7 @@ function StatusBadge({ status }) {
 
 // ── Payment method label ──────────────────────────────────────────────────────
 function methodLabel(m) {
-  const map = { cash: 'Cash', upi: 'UPI', bank_transfer: 'Bank Transfer', card: 'Card', cashfree: 'Cashfree', other: 'Other' };
+  const map = { cash: 'Cash', upi: 'UPI', bank_transfer: 'Bank Transfer', card: 'Card', razorpay: 'Razorpay', other: 'Other' };
   return map[m] || m || '—';
 }
 
@@ -202,7 +202,7 @@ function BatchPaymentCard({ batch, transactions, onGoToClasses }) {
             ⏸ Batch on hold — credits exhausted.
           </div>
           <a
-            href={`https://wa.me/918595623713?text=Hi%2C%20I%20need%20help%20with%20my%20class%20credits%20for%20batch%3A%20${encodeURIComponent(batch.batch_name || '')}`}
+            href={`https://wa.me/917650907755?text=Hi%2C%20I%20need%20help%20with%20my%20class%20credits%20for%20batch%3A%20${encodeURIComponent(batch.batch_name || '')}`}
             target="_blank"
             rel="noopener noreferrer"
             className="flex items-center justify-center gap-2 px-3 py-2 text-xs font-bold bg-green-500 text-white rounded-lg hover:bg-green-600 transition-colors"

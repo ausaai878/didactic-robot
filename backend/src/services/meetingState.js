@@ -112,7 +112,7 @@ function addPeer(classId, userId, peerData) {
     recvTransportId: null,
     producers: new Map(),  // producerId → { kind, appData }
     consumers: new Map(),  // consumerId → { producerId, kind }
-    mediaState: { mic: false, cam: false, screen: false },
+    mediaState: { mic: false, cam: false, screen: false, blur: false },
     joinedAt: Date.now(),
   };
   room.peers.set(String(userId), peer);
@@ -361,6 +361,19 @@ function getStats() {
   };
 }
 
+function updatePeerBlurState(classId, userId, isBlurOn) {
+  const peer = getPeer(classId, userId);
+  if (peer) {
+    if (!peer.mediaState) {
+      peer.mediaState = { mic: false, cam: false, screen: false, blur: false };
+    }
+    peer.mediaState.blur = !!isBlurOn;
+    syncRoomToDb(classId).catch(() => {});
+    return true;
+  }
+  return false;
+}
+
 module.exports = {
   // Room
   createRoom, getRoom, hasRoom, deleteRoom, getAllRooms,
@@ -381,4 +394,6 @@ module.exports = {
   setRecording, getRecording, clearRecording,
   // Diagnostics
   getStats,
+  // Background Blur state sync
+  updatePeerBlurState,
 };

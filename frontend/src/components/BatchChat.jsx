@@ -19,8 +19,15 @@ export default function BatchChat({ batchId, batchName, type }) {
   const user = useAuthStore((state) => state.user);
   const isViewOnly = user?.role === 'channel_partner' && type !== 'internal';
   
+  const [members, setMembers] = useState([]);
+  const [editingId, setEditingId] = useState(null);
+  const [editText, setEditText] = useState('');
+  const [showMentionMenu, setShowMentionMenu] = useState(false);
+  const [mentionQuery, setMentionQuery] = useState('');
+
   useEffect(() => {
     fetchMessages();
+    fetchMembers();
     initializeSocket();
     
     // Refresh relative timestamps every 60 seconds
@@ -34,25 +41,29 @@ export default function BatchChat({ batchId, batchName, type }) {
       }
     };
   }, [batchId, type]);
-  
-  useEffect(() => {
-    scrollToBottom();
-  }, [messages]);
-  
+
+  const fetchMembers = async () => {
+    try {
+      const response = await api.get(`/batch-chat/${batchId}/members${type ? `?type=${type}` : ''}`);
+      setMembers(response.data.members || []);
+    } catch (err) {
+      console.error('Failed to fetch batch members:', err);
+    }
+  };
+
   const initializeSocket = () => {
     const socketUrl = import.meta.env.VITE_API_URL?.replace('/api', '') || 'http://localhost:5001';
     socketRef.current = io(socketUrl);
 
     socketRef.current.on('connect', () => {
       console.log('Connected to batch chat');
-      // Register user for single-session enforcement
       if (user?.id) {
         socketRef.current.emit('register-user', user.id);
+        socketRef.current.emit('join-user-room', user.id);
       }
       socketRef.current.emit('join-batch-chat', { batchId, type });
     });
 
-    // Session invalidated by new login on another device
     socketRef.current.on('session-invalidated', () => {
       toast.error('You have been logged in on another device. Please log in again.', { duration: 8000 });
       setTimeout(() => {
@@ -61,22 +72,26 @@ export default function BatchChat({ batchId, batchName, type }) {
       }, 2000);
     });
 
-    // Message blocked by content filter
     socketRef.current.on('message-blocked', (data) => {
       toast.error(data.reason || 'Message blocked: contact info not allowed.', { duration: 5000 });
     });
 
+    socketRef.current.on('user-mentioned', (data) => {
+      toast(`🔔 ${data.senderName} tagged you: "${data.message.slice(0, 60)}"`, {
+        duration: 5000,
+        position: 'top-right',
+      });
+    });
+
     socketRef.current.on('new-batch-message', (data) => {
-      // Isolate messages by type
       const messageType = data.type || null;
       const currentType = type || null;
       if (messageType !== currentType) return;
 
-      // Ensure proper type comparison (user_id might be string or number)
       const messageUserId = data.message.user_id;
       const currentUserId = user?.id;
       
-      if (!currentUserId) return; // Wait for user to be available
+      if (!currentUserId) return;
       
       const isOwnMessage = String(messageUserId) === String(currentUserId);
       
@@ -86,7 +101,15 @@ export default function BatchChat({ batchId, batchName, type }) {
           position: 'top-right',
         });
       }
-      setMessages((prev) => [...prev, data.message]);
+      setMessages((prev) => {
+        if (prev.some(m => String(m.id) === String(data.message.id))) return prev;
+        return [...prev, data.message];
+      });
+    });
+
+    socketRef.current.on('batch-message-edited', (data) => {
+      const updatedMsg = data.message || data;
+      setMessages((prev) => prev.map(m => String(m.id) === String(updatedMsg.id) ? updatedMsg : m));
     });
 
     socketRef.current.on('user-typing-batch', (data) => {
@@ -102,18 +125,73 @@ export default function BatchChat({ batchId, batchName, type }) {
       }
     });
   };
-  
+
   const fetchMessages = async () => {
     try {
-      const response = await api.get(`/batch-chat/${batchId}/messages?limit=100${type ? `&type=${type}` : ''}`);
+      const response = await api.get(`/batch-chat/${batchId}/messages?limit=500${type ? `&type=${type}` : ''}`);
       const msgs = response.data.messages || [];
-      // Messages are already in chronological order (oldest first) from backend
       setMessages(msgs);
     } catch (error) {
       console.error('Error fetching messages:', error);
       toast.error('Failed to load messages');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleTextChange = (value) => {
+    setNewMessage(value);
+    handleTyping();
+
+    // Check for @ mention trigger
+    const lastAtIndex = value.lastIndexOf('@');
+    if (lastAtIndex !== -1) {
+      const textAfterAt = value.slice(lastAtIndex + 1);
+      if (!textAfterAt.includes(' ')) {
+        setShowMentionMenu(true);
+        setMentionQuery(textAfterAt.toLowerCase());
+        return;
+      }
+    }
+    setShowMentionMenu(false);
+  };
+
+  const handleSelectMention = (member) => {
+    const lastAtIndex = newMessage.lastIndexOf('@');
+    if (lastAtIndex !== -1) {
+      const updatedText = newMessage.slice(0, lastAtIndex) + `@${member.name} `;
+      setNewMessage(updatedText);
+    }
+    setShowMentionMenu(false);
+  };
+
+  const handleStartEdit = (message) => {
+    setEditingId(message.id);
+    setEditText(message.message || '');
+  };
+
+  const handleSaveEdit = async (messageId) => {
+    if (!editText.trim()) return;
+    try {
+      const response = await api.put(`/batch-chat/${batchId}/messages/${messageId}${type ? `?type=${type}` : ''}`, {
+        message: editText.trim()
+      });
+
+      const updatedMsg = response.data.message;
+      setMessages((prev) => prev.map(m => String(m.id) === String(messageId) ? updatedMsg : m));
+
+      socketRef.current?.emit('edit-batch-message', {
+        batchId,
+        type,
+        message: updatedMsg
+      });
+
+      setEditingId(null);
+      setEditText('');
+      toast.success('Message updated');
+    } catch (err) {
+      console.error('Error editing message:', err);
+      toast.error(err.response?.data?.error || 'Failed to edit message');
     }
   };
   
@@ -264,6 +342,25 @@ export default function BatchChat({ batchId, batchName, type }) {
     return url ? url.replace('/api', '') : '';
   };
 
+  const renderFormattedMessage = (text) => {
+    if (!text) return null;
+    const parts = text.split(/(@[A-Za-z0-9_.\-\s]+(?=[.,\s]|$))/g);
+    return parts.map((part, index) => {
+      if (part.startsWith('@')) {
+        return (
+          <span key={index} className="inline-block font-semibold text-blue-600 bg-blue-50 px-1.5 py-0.5 rounded border border-blue-200 mx-0.5 text-xs">
+            {part}
+          </span>
+        );
+      }
+      return part;
+    });
+  };
+
+  const filteredMembers = members.filter(m => 
+    m.name?.toLowerCase().includes(mentionQuery) && m.id !== user?.id
+  );
+
   if (loading) {
     return (
       <div className="flex items-center justify-center h-full">
@@ -276,17 +373,19 @@ export default function BatchChat({ batchId, batchName, type }) {
   }
   
   return (
-    <div className="flex flex-col h-full bg-surface">
+    <div className="flex flex-col h-full bg-surface relative">
       {/* Header */}
-      <div className="px-4 py-3 border-b border-outline-variant bg-surface-container flex items-center gap-3">
-        <div className="w-8 h-8 rounded-full bg-primary/10 flex items-center justify-center">
-          <svg className="w-4 h-4 text-primary" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2}>
-            <path strokeLinecap="round" strokeLinejoin="round" d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />
-          </svg>
-        </div>
-        <div>
-          <h3 className="font-bold text-sm">{batchName}</h3>
-          <p className="text-[10px] text-on-surface-variant">{messages.length} message{messages.length !== 1 ? 's' : ''}</p>
+      <div className="px-4 py-3 border-b border-outline-variant bg-surface-container flex items-center justify-between">
+        <div className="flex items-center gap-3">
+          <div className="w-8 h-8 rounded-full bg-primary/10 flex items-center justify-center">
+            <svg className="w-4 h-4 text-primary" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2}>
+              <path strokeLinecap="round" strokeLinejoin="round" d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />
+            </svg>
+          </div>
+          <div>
+            <h3 className="font-bold text-sm">{batchName}</h3>
+            <p className="text-[10px] text-on-surface-variant">{messages.length} message{messages.length !== 1 ? 's' : ''} (16 days retention)</p>
+          </div>
         </div>
       </div>
       
@@ -300,7 +399,8 @@ export default function BatchChat({ batchId, batchName, type }) {
           </div>
         ) : (
           messages.map((message) => {
-            const isOwn = user?.id && message.user_id === user.id;
+            const isOwn = user?.id && String(message.user_id) === String(user.id);
+            const isEditing = editingId === message.id;
             
             return (
               <div
@@ -315,6 +415,9 @@ export default function BatchChat({ batchId, batchName, type }) {
                     <span className="text-[10px] text-on-surface-variant" title={new Date(message.created_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', day: '2-digit', month: 'short', hour12: true })}>
                       {formatTime(message.created_at, tick)}
                     </span>
+                    {message.is_edited && (
+                      <span className="text-[9px] text-gray-400 italic">(edited)</span>
+                    )}
                   </div>
                   
                   <div
@@ -324,51 +427,95 @@ export default function BatchChat({ batchId, batchName, type }) {
                         : 'bg-gray-100 text-gray-900 rounded-bl-sm border border-gray-200'
                     }`}
                   >
-                    {message.message && (
-                      <p className="text-sm whitespace-pre-wrap break-words">
-                        {message.message}
-                      </p>
-                    )}
-                    
-                    {message.media_url && (
-                      <div className="mt-2 rounded-lg overflow-hidden max-w-full">
-                        {message.media_type === 'image' ? (
-                          <a href={`${getBaseUrl()}${message.media_url}`} target="_blank" rel="noopener noreferrer">
-                            <img 
-                              src={`${getBaseUrl()}${message.media_url}`} 
-                              alt={message.media_name}
-                              className="max-h-64 w-auto object-contain rounded-lg hover:opacity-90 transition-opacity"
-                            />
-                          </a>
-                        ) : message.media_type === 'video' ? (
-                          <video 
-                            src={`${getBaseUrl()}${message.media_url}`} 
-                            controls 
-                            className="max-h-64 w-full rounded-lg"
-                          />
-                        ) : (
-                          <a 
-                            href={`${getBaseUrl()}${message.media_url}`} 
-                            target="_blank" 
-                            rel="noopener noreferrer"
-                            className="flex items-center gap-2 p-2 bg-black/10 rounded hover:bg-black/20 transition-colors text-xs"
+                    {isEditing ? (
+                      <div className="flex flex-col gap-2 min-w-[220px]">
+                        <input
+                          type="text"
+                          value={editText}
+                          onChange={(e) => setEditText(e.target.value)}
+                          className="px-3 py-1.5 text-sm text-gray-900 bg-white border border-gray-300 rounded focus:outline-none"
+                          autoFocus
+                        />
+                        <div className="flex gap-2 justify-end">
+                          <button
+                            onClick={() => setEditingId(null)}
+                            className="text-xs text-gray-300 hover:text-white px-2 py-0.5"
                           >
-                            <span>📁</span>
-                            <span className="truncate max-w-[150px]">{message.media_name}</span>
-                          </a>
-                        )}
+                            Cancel
+                          </button>
+                          <button
+                            onClick={() => handleSaveEdit(message.id)}
+                            className="text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 px-3 py-0.5 rounded"
+                          >
+                            Save
+                          </button>
+                        </div>
                       </div>
+                    ) : (
+                      <>
+                        {message.message && (
+                          <p className="text-sm whitespace-pre-wrap break-words">
+                            {renderFormattedMessage(message.message)}
+                          </p>
+                        )}
+                        
+                        {message.media_url && (
+                          <div className="mt-2 rounded-lg overflow-hidden max-w-full">
+                            {message.media_type === 'image' ? (
+                              <a href={`${getBaseUrl()}${message.media_url}`} target="_blank" rel="noopener noreferrer">
+                                <img 
+                                  src={`${getBaseUrl()}${message.media_url}`} 
+                                  alt={message.media_name}
+                                  className="max-h-64 w-auto object-contain rounded-lg hover:opacity-90 transition-opacity"
+                                />
+                              </a>
+                            ) : message.media_type === 'video' ? (
+                              <video 
+                                src={`${getBaseUrl()}${message.media_url}`} 
+                                controls 
+                                className="max-h-64 w-full rounded-lg"
+                              />
+                            ) : (
+                              <a 
+                                href={`${getBaseUrl()}${message.media_url}`} 
+                                target="_blank" 
+                                rel="noopener noreferrer"
+                                className="flex items-center gap-2 p-2 bg-black/10 rounded hover:bg-black/20 transition-colors text-xs"
+                              >
+                                <span>📁</span>
+                                <span className="truncate max-w-[150px]">{message.media_name}</span>
+                              </a>
+                            )}
+                          </div>
+                        )}
+                      </>
                     )}
                   </div>
                   
-                  {isOwn && (
-                    <button
-                      onClick={() => handleDeleteMessage(message.id)}
-                      className="text-[10px] text-red-600 hover:underline mt-1"
-                    >
-                      Delete
-                    </button>
-                  )}
+                  {(() => {
+                    const msgAgeMs = Date.now() - new Date(message.created_at || Date.now()).getTime();
+                    const isWithin15Mins = msgAgeMs <= 15 * 60 * 1000;
+                    const isAdmin = user?.role === 'admin' || user?.role === 'sub_admin';
+                    const canModify = isAdmin || (isOwn && isWithin15Mins);
+
+                    return canModify && !isEditing ? (
+                      <div className="flex items-center gap-2 mt-1">
+                        <button
+                          onClick={() => handleStartEdit(message)}
+                          className="text-[10px] text-blue-500 hover:underline"
+                        >
+                          Edit
+                        </button>
+                        <span className="text-[10px] text-gray-300">•</span>
+                        <button
+                          onClick={() => handleDeleteMessage(message.id)}
+                          className="text-[10px] text-red-600 hover:underline"
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    ) : null;
+                  })()}
                 </div>
               </div>
             );
@@ -384,6 +531,23 @@ export default function BatchChat({ batchId, batchName, type }) {
         <div ref={messagesEndRef} />
       </div>
       
+      {/* Mention Dropdown Menu */}
+      {showMentionMenu && filteredMembers.length > 0 && (
+        <div className="absolute bottom-16 left-12 z-50 bg-white border border-gray-200 rounded-xl shadow-xl max-h-48 overflow-y-auto w-64 p-1">
+          <div className="text-[10px] font-bold text-gray-400 px-3 py-1 uppercase tracking-wider">Tag Member</div>
+          {filteredMembers.map((m) => (
+            <button
+              key={m.id}
+              onClick={() => handleSelectMention(m)}
+              className="w-full text-left px-3 py-1.5 hover:bg-blue-50 rounded-lg flex items-center justify-between text-xs transition-colors"
+            >
+              <span className="font-semibold text-gray-800">@{m.name}</span>
+              <span className="text-[10px] text-gray-400 capitalize">{m.role}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
       {/* Input */}
       <div className="px-4 py-3 border-t border-outline-variant bg-surface-container">
         <form onSubmit={handleSendMessage} className="flex gap-2 items-end">
@@ -409,17 +573,14 @@ export default function BatchChat({ batchId, batchName, type }) {
           <input
             type="text"
             value={newMessage}
-            onChange={(e) => {
-              setNewMessage(e.target.value);
-              handleTyping();
-            }}
+            onChange={(e) => handleTextChange(e.target.value)}
             onKeyPress={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
                 handleSendMessage(e);
               }
             }}
-            placeholder={isViewOnly ? "Standard chat is view-only. Use Internal Chat to message." : "Type a message..."}
+            placeholder={isViewOnly ? "Standard chat is view-only. Use Internal Chat to message." : "Type @ to mention someone..."}
             maxLength={2000}
             className="flex-1 px-4 py-2.5 rounded-full border border-outline-variant bg-white focus:outline-none focus:ring-2 focus:ring-primary text-sm disabled:opacity-60"
             disabled={sending || isViewOnly}
@@ -441,7 +602,7 @@ export default function BatchChat({ batchId, batchName, type }) {
           </button>
         </form>
         <p className="text-[10px] text-on-surface-variant mt-1.5 px-1">
-          {newMessage.length}/2000 · Enter or click Send
+          {newMessage.length}/2000 · Enter or click Send · Type @ to tag
         </p>
       </div>
     </div>
